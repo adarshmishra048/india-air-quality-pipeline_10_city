@@ -1,0 +1,62 @@
+[
+  {
+    "city_id": "delhi",
+    "latitude": 28.6139,
+    "longitude": 77.209,
+    "search_radius_meters": 25000
+  },
+  {
+    "city_id": "mumbai",
+    "latitude": 19.076,
+    "longitude": 72.8777,
+    "search_radius_meters": 25000
+  },
+  {
+    "city_id": "kolkata",
+    "latitude": 22.5726,
+    "longitude": 88.3639,
+    "search_radius_meters": 25000
+  },
+  {
+    "city_id": "chennai",
+    "latitude": 13.0827,
+    "longitude": 80.2707,
+    "search_radius_meters": 25000
+  },
+  {
+    "city_id": "bengaluru",
+    "latitude": 12.9716,
+    "longitude": 77.5946,
+    "search_radius_meters": 25000
+  },
+  {
+    "city_id": "hyderabad",
+    "latitude": 17.385,
+    "longitude": 78.4867,
+    "search_radius_meters": 25000
+  },
+  {
+    "city_id": "lucknow",
+    "latitude": 26.8467,
+    "longitude": 80.9462,
+    "search_radius_meters": 25000
+  },
+  {
+    "city_id": "jaipur",
+    "latitude": 26.9124,
+    "longitude": 75.7873,
+    "search_radius_meters": 25000
+  },
+  {
+    "city_id": "pune",
+    "latitude": 18.5204,
+    "longitude": 73.8567,
+    "search_radius_meters": 25000
+  },
+  {
+    "city_id": "ahmedabad",
+    "latitude": 23.0225,
+    "longitude": 72.5714,
+    "search_radius_meters": 25000
+  }
+]

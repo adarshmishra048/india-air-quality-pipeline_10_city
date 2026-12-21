@@ -1,0 +1,10 @@
+[
+  {
+    "location_id": 6358,
+    "location_name": "Mandir Marg",
+    "city_id": "delhi",
+    "provider": "CPCB",
+    "classification_status": "pending",
+    "pipeline_status": "enabled_for_testing"
+  }
+]

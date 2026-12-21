@@ -1,0 +1,10 @@
+[
+  {
+    "sensor_id": 12234778,
+    "location_id": 6358,
+    "parameter": "pm25",
+    "unit": "µg/m³",
+    "sensor_status": "unknown",
+    "pipeline_enabled": true
+  }
+]

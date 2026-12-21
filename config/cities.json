@@ -1,0 +1,52 @@
+[
+  {
+    "city_id": "delhi",
+    "city_name": "Delhi",
+    "country_code": "IN"
+  },
+  {
+    "city_id": "mumbai",
+    "city_name": "Mumbai",
+    "country_code": "IN"
+  },
+  {
+    "city_id": "kolkata",
+    "city_name": "Kolkata",
+    "country_code": "IN"
+  },
+  {
+    "city_id": "chennai",
+    "city_name": "Chennai",
+    "country_code": "IN"
+  },
+  {
+    "city_id": "bengaluru",
+    "city_name": "Bengaluru",
+    "country_code": "IN"
+  },
+  {
+    "city_id": "hyderabad",
+    "city_name": "Hyderabad",
+    "country_code": "IN"
+  },
+  {
+    "city_id": "lucknow",
+    "city_name": "Lucknow",
+    "country_code": "IN"
+  },
+  {
+    "city_id": "jaipur",
+    "city_name": "Jaipur",
+    "country_code": "IN"
+  },
+  {
+    "city_id": "pune",
+    "city_name": "Pune",
+    "country_code": "IN"
+  },
+  {
+    "city_id": "ahmedabad",
+    "city_name": "Ahmedabad",
+    "country_code": "IN"
+  }
+]
