@@ -3,7 +3,7 @@ from pathlib import Path
 from collections import Counter
 from datetime import datetime, timezone
 
-from prepare_sensor_discovery_batch import (
+from maintenance.prepare_sensor_discovery_batch import (
     load_latest_registry,
     filter_eligible_locations,
 )

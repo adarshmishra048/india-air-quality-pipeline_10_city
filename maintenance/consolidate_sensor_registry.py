@@ -4,12 +4,12 @@ from pathlib import Path
 from datetime import datetime, timezone
 from collections import defaultdict, Counter
 
-from prepare_sensor_discovery_batch import (
+from maintenance.prepare_sensor_discovery_batch import (
     load_latest_registry,
     filter_eligible_locations,
 )
 
-from sensor_discovery_state import (
+from maintenance.sensor_discovery_state import (
     load_discovery_history,
     build_location_history,
     build_discovery_state,

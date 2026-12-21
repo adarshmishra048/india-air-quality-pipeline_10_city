@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from collections import Counter
 
-from prepare_next_sensor_discovery_batch import (
+from maintenance.prepare_next_sensor_discovery_batch import (
     main as prepare_next_batch,
 )
 
@@ -13,13 +13,13 @@ from discover_location_sensors import (
     main as execute_discovery,
 )
 
-from sensor_discovery_state import (
+from maintenance.sensor_discovery_state import (
     load_discovery_history,
     build_location_history,
     build_discovery_state,
 )
 
-from prepare_sensor_discovery_batch import (
+from maintenance.prepare_sensor_discovery_batch import (
     load_latest_registry,
     filter_eligible_locations,
 )
