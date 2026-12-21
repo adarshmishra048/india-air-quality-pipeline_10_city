@@ -24,6 +24,9 @@ class DailyPipelineTests(unittest.TestCase):
 
         self.live_run_dir = self.root / "live_runs"
         self.daily_run_dir = self.root / "daily_runs"
+        self.extraction_dir = self.root / "extraction_manifests"
+        self.extraction_dir.mkdir()
+        self.extraction_manifest_path = self.extraction_dir / "extraction_fixture.json"
 
         self.extraction_date = "2026-12-18"
 
@@ -48,6 +51,7 @@ class DailyPipelineTests(unittest.TestCase):
             "status": "success",
             "date_utc": self.extraction_date,
             "api_requests_made": 10,
+            "extraction_manifest": str(self.extraction_manifest_path),
             "silver_file": str(self.root / "silver.json"),
             "gold_file": str(self.root / "gold.json"),
             "summary": {
@@ -88,6 +92,16 @@ class DailyPipelineTests(unittest.TestCase):
         self.mock_find = self.start_patch(
             "find_successful_run",
             return_value=None,
+        )
+
+        self.mock_extraction_guard = self.start_patch(
+            "ensure_no_unresolved_extractions",
+            return_value={
+                "matching_count": 0,
+                "protected_count": 0,
+                "unresolved_count": 0,
+                "recovery_required": False,
+            },
         )
 
         self.mock_refresh = self.start_patch(
@@ -131,6 +145,8 @@ class DailyPipelineTests(unittest.TestCase):
             execute=execute,
             live_run_dir=self.live_run_dir,
             daily_run_dir=self.daily_run_dir,
+            extraction_dir=self.extraction_dir,
+            lock_path=self.root / "daily_pipeline.lock",
         )
 
     def create_live_fixture(self):
@@ -241,6 +257,12 @@ class DailyPipelineTests(unittest.TestCase):
         self.mock_refresh.assert_not_called()
         self.mock_live.assert_not_called()
         self.mock_validate.assert_not_called()
+        self.mock_extraction_guard.assert_called_once_with(
+            extraction_date=self.extraction_date,
+            extraction_dir=self.extraction_dir,
+            validated_extraction_manifest=None,
+            parameter=daily.PARAMETER,
+        )
 
         self.assertFalse(self.daily_run_dir.exists())
 
@@ -269,6 +291,13 @@ class DailyPipelineTests(unittest.TestCase):
 
         self.mock_refresh.assert_not_called()
         self.mock_live.assert_not_called()
+
+        self.mock_extraction_guard.assert_called_once_with(
+            extraction_date=self.extraction_date,
+            extraction_dir=self.extraction_dir,
+            validated_extraction_manifest=str(self.extraction_manifest_path),
+            parameter=daily.PARAMETER,
+        )
 
         self.assertFalse(self.daily_run_dir.exists())
 

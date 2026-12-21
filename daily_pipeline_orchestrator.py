@@ -11,6 +11,15 @@ from pathlib import Path
 from registry_loader import load_registries
 from refresh_pilot_sensor_metadata import refresh_registry
 from live_pipeline_orchestrator import run_live_pipeline
+from pipeline_lock import (
+    acquire_pipeline_lock,
+    DEFAULT_LOCK_PATH,
+)
+from pipeline_recovery import (
+    ensure_no_unresolved_runs,
+    ensure_no_unresolved_extractions,
+    EXTRACTION_DIR,
+)
 
 # ============================================================
 # CONFIGURATION
@@ -602,7 +611,7 @@ def find_successful_run(
 # ============================================================
 
 
-def run_daily_pipeline(
+def _run_daily_pipeline(
     registry_dir,
     extraction_date=None,
     min_coverage=DEFAULT_MIN_COVERAGE,
@@ -610,6 +619,7 @@ def run_daily_pipeline(
     execute=False,
     live_run_dir=LIVE_RUN_DIR,
     daily_run_dir=DAILY_RUN_DIR,
+    extraction_dir=EXTRACTION_DIR,
 ):
     registry_dir = Path(registry_dir)
 
@@ -633,6 +643,25 @@ def run_daily_pipeline(
     print(f"Execution mode: {'LIVE' if execute else 'DRY RUN'}")
 
     # --------------------------------------------------------
+    # Previous run recovery protection
+    # --------------------------------------------------------
+
+    print("\nPREVIOUS RUN RECOVERY CHECK")
+    print("-" * 70)
+
+    recovery_report = ensure_no_unresolved_runs(
+        extraction_date=extraction_date,
+        live_run_dir=live_run_dir,
+        daily_run_dir=daily_run_dir,
+    )
+
+    print("Successful previous manifests: " f"{recovery_report['successful_count']}")
+
+    print("Unresolved previous manifests: " f"{recovery_report['unresolved_count']}")
+
+    print("Recovery safety check: PASSED")
+
+    # --------------------------------------------------------
     # Check for existing successful run
     # --------------------------------------------------------
 
@@ -642,6 +671,31 @@ def run_daily_pipeline(
         min_coverage=min_coverage,
         run_dir=live_run_dir,
     )
+
+    # --------------------------------------------------------
+    # Extraction history protection
+    # --------------------------------------------------------
+
+    print("\nEXTRACTION HISTORY SAFETY CHECK")
+    print("-" * 70)
+
+    validated_extraction_manifest = None
+
+    if existing is not None:
+        _, existing_manifest = existing
+        validated_extraction_manifest = existing_manifest["extraction_manifest"]
+
+    extraction_history = ensure_no_unresolved_extractions(
+        extraction_date=extraction_date,
+        extraction_dir=extraction_dir,
+        validated_extraction_manifest=validated_extraction_manifest,
+        parameter=PARAMETER,
+    )
+
+    print(f"Matching extraction manifests: {extraction_history['matching_count']}")
+    print(f"Validated extraction manifests: {extraction_history['protected_count']}")
+    print(f"Unresolved extraction manifests: {extraction_history['unresolved_count']}")
+    print("Extraction history safety check: PASSED")
 
     if existing is not None:
         existing_path, existing_manifest = existing
@@ -940,6 +994,86 @@ def run_daily_pipeline(
         **manifest,
         "daily_run_manifest": str(manifest_path),
     }
+
+
+# ============================================================
+# LOCK-PROTECTED DAILY PIPELINE
+# ============================================================
+
+
+def run_daily_pipeline(
+    registry_dir,
+    extraction_date=None,
+    min_coverage=DEFAULT_MIN_COVERAGE,
+    *,
+    execute=False,
+    live_run_dir=LIVE_RUN_DIR,
+    daily_run_dir=DAILY_RUN_DIR,
+    extraction_dir=EXTRACTION_DIR,
+    lock_path=DEFAULT_LOCK_PATH,
+):
+    """
+    Run the daily pipeline with exclusive locking and recovery protection.
+
+    Dry runs remain read-only and do not acquire a lock.
+
+    Live executions acquire the lock before checking for
+    existing successful runs and retain it until completion.
+    """
+
+    extraction_date = resolve_extraction_date(extraction_date)
+
+    min_coverage = validate_coverage_threshold(min_coverage)
+
+    # --------------------------------------------------------
+    # Dry-run mode: no lock or filesystem changes
+    # --------------------------------------------------------
+
+    if not execute:
+        return _run_daily_pipeline(
+            registry_dir=registry_dir,
+            extraction_date=extraction_date,
+            min_coverage=min_coverage,
+            execute=False,
+            live_run_dir=live_run_dir,
+            daily_run_dir=daily_run_dir,
+            extraction_dir=extraction_dir,
+        )
+
+    # --------------------------------------------------------
+    # Live mode: acquire exclusive execution lock
+    # --------------------------------------------------------
+
+    print("=" * 70)
+    print("DAILY PIPELINE EXECUTION LOCK")
+    print("=" * 70)
+
+    print(f"Lock path: {Path(lock_path).resolve()}")
+    print("Acquiring exclusive pipeline lock...")
+
+    with acquire_pipeline_lock(
+        lock_path=lock_path,
+        extraction_date=extraction_date,
+    ) as lock_metadata:
+
+        print("Pipeline lock acquired: PASSED")
+        print(f"Process ID: {lock_metadata['pid']}")
+        print(f"Hostname: {lock_metadata['hostname']}")
+        print(f"Acquired at: {lock_metadata['acquired_at']}")
+
+        try:
+            return _run_daily_pipeline(
+                registry_dir=registry_dir,
+                extraction_date=extraction_date,
+                min_coverage=min_coverage,
+                execute=True,
+                live_run_dir=live_run_dir,
+                daily_run_dir=daily_run_dir,
+                extraction_dir=extraction_dir,
+            )
+
+        finally:
+            print("\nReleasing pipeline execution lock...")
 
 
 # ============================================================
