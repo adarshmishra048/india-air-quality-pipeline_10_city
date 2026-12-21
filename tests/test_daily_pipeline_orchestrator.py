@@ -1,0 +1,574 @@
+import io
+import json
+import unittest
+
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import daily_pipeline_orchestrator as daily
+
+
+class DailyPipelineTests(unittest.TestCase):
+
+    def setUp(self):
+        self.temp_dir = TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+
+        self.root = Path(self.temp_dir.name)
+
+        self.registry_dir = self.root / "registry"
+        self.refreshed_registry = self.root / "refreshed_registry"
+
+        self.live_run_dir = self.root / "live_runs"
+        self.daily_run_dir = self.root / "daily_runs"
+
+        self.extraction_date = "2026-12-18"
+
+        self.identities = {
+            (
+                city,
+                index,
+                index + 1000,
+                daily.PARAMETER,
+                daily.UNIT,
+            )
+            for index, city in enumerate(
+                sorted(daily.EXPECTED_CITIES),
+                start=1,
+            )
+        }
+
+        self.live_manifest_path = self.live_run_dir / "live_fixture.json"
+
+        self.live_manifest = {
+            "run_id": "live_fixture",
+            "status": "success",
+            "date_utc": self.extraction_date,
+            "api_requests_made": 10,
+            "silver_file": str(self.root / "silver.json"),
+            "gold_file": str(self.root / "gold.json"),
+            "summary": {
+                "bronze_records": 100,
+                "silver_records": 100,
+                "accepted_silver_records": 100,
+                "excluded_silver_records": 0,
+                "gold_daily_summaries": 10,
+            },
+        }
+
+        self.refresh_manifest = {
+            "manifest": {
+                "metadata_refresh_run_id": "refresh_fixture",
+                "api_requests_made": 10,
+            }
+        }
+
+        # Suppress normal pipeline console output.
+
+        output = redirect_stdout(io.StringIO())
+        output.__enter__()
+
+        self.addCleanup(
+            output.__exit__,
+            None,
+            None,
+            None,
+        )
+
+        # Mock external pipeline dependencies.
+
+        self.mock_identities = self.start_patch(
+            "get_registry_identities",
+            return_value=self.identities,
+        )
+
+        self.mock_find = self.start_patch(
+            "find_successful_run",
+            return_value=None,
+        )
+
+        self.mock_refresh = self.start_patch(
+            "refresh_registry",
+            return_value=self.refreshed_registry,
+        )
+
+        self.mock_load = self.start_patch(
+            "load_registries",
+            return_value=self.refresh_manifest,
+        )
+
+        self.mock_live = self.start_patch(
+            "run_live_pipeline",
+            return_value=self.live_manifest_path,
+        )
+
+        self.mock_validate = self.start_patch(
+            "validate_successful_run",
+            return_value=self.live_manifest,
+        )
+
+    def start_patch(self, name, **kwargs):
+        patcher = patch.object(
+            daily,
+            name,
+            **kwargs,
+        )
+
+        mocked = patcher.start()
+
+        self.addCleanup(patcher.stop)
+
+        return mocked
+
+    def run_pipeline(self, execute=False):
+        return daily.run_daily_pipeline(
+            registry_dir=self.registry_dir,
+            extraction_date=self.extraction_date,
+            min_coverage=75,
+            execute=execute,
+            live_run_dir=self.live_run_dir,
+            daily_run_dir=self.daily_run_dir,
+        )
+
+    def create_live_fixture(self):
+        self.live_run_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        self.live_manifest_path.write_text(
+            json.dumps(self.live_manifest),
+            encoding="utf-8",
+        )
+
+    def read_daily_manifest(self):
+        paths = list(self.daily_run_dir.glob("*.json"))
+
+        self.assertEqual(len(paths), 1)
+
+        return json.loads(paths[0].read_text(encoding="utf-8"))
+
+    # ========================================================
+    # DATE VALIDATION
+    # ========================================================
+
+    def test_default_previous_utc_date(self):
+        expected = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+
+        self.assertEqual(
+            daily.resolve_extraction_date(),
+            expected,
+        )
+
+    def test_explicit_completed_date(self):
+        self.assertEqual(
+            daily.resolve_extraction_date("2026-12-18"),
+            "2026-12-18",
+        )
+
+    def test_current_date_rejected(self):
+        today = datetime.now(timezone.utc).date().isoformat()
+
+        with self.assertRaises(daily.DailyPipelineError):
+            daily.resolve_extraction_date(today)
+
+    def test_future_date_rejected(self):
+        future = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
+
+        with self.assertRaises(daily.DailyPipelineError):
+            daily.resolve_extraction_date(future)
+
+    def test_invalid_date_format(self):
+        for value in (
+            "18-12-2026",
+            "20261218",
+            "2026-02-30",
+            "invalid",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(daily.DailyPipelineError):
+                    daily.resolve_extraction_date(value)
+
+    # ========================================================
+    # COVERAGE VALIDATION
+    # ========================================================
+
+    def test_valid_coverage_threshold(self):
+        for value in (0.1, 50, 75, 100):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    daily.validate_coverage_threshold(value),
+                    float(value),
+                )
+
+    def test_invalid_coverage_threshold(self):
+        for value in (
+            0,
+            -1,
+            101,
+            float("nan"),
+            float("inf"),
+            True,
+            None,
+            "invalid",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(daily.DailyPipelineError):
+                    daily.validate_coverage_threshold(value)
+
+    # ========================================================
+    # DRY RUN AND DUPLICATE PREVENTION
+    # ========================================================
+
+    def test_dry_run_no_api_or_data_writes(self):
+        result = self.run_pipeline(execute=False)
+
+        self.assertEqual(
+            result["status"],
+            "dry_run",
+        )
+
+        self.assertEqual(
+            result["api_requests_made"],
+            0,
+        )
+
+        self.assertIsNone(result["daily_run_manifest"])
+
+        self.mock_refresh.assert_not_called()
+        self.mock_live.assert_not_called()
+        self.mock_validate.assert_not_called()
+
+        self.assertFalse(self.daily_run_dir.exists())
+
+    def test_existing_successful_run_skipped(self):
+        self.mock_find.return_value = (
+            self.live_manifest_path,
+            self.live_manifest,
+        )
+
+        result = self.run_pipeline(execute=True)
+
+        self.assertEqual(
+            result["status"],
+            "skipped",
+        )
+
+        self.assertEqual(
+            result["reason"],
+            "already_processed",
+        )
+
+        self.assertEqual(
+            result["api_requests_made"],
+            0,
+        )
+
+        self.mock_refresh.assert_not_called()
+        self.mock_live.assert_not_called()
+
+        self.assertFalse(self.daily_run_dir.exists())
+
+    def test_corrupted_existing_run_stops_execution(self):
+        self.mock_find.side_effect = daily.DailyPipelineError(
+            "File integrity validation failed."
+        )
+
+        with self.assertRaises(daily.DailyPipelineError):
+            self.run_pipeline(execute=True)
+
+        self.mock_refresh.assert_not_called()
+        self.mock_live.assert_not_called()
+
+        self.assertFalse(self.daily_run_dir.exists())
+
+    # ========================================================
+    # SUCCESSFUL DAILY EXECUTION
+    # ========================================================
+
+    def test_successful_daily_execution(self):
+        self.create_live_fixture()
+
+        result = self.run_pipeline(execute=True)
+
+        self.assertEqual(
+            result["status"],
+            "success",
+        )
+
+        self.assertEqual(
+            result["metadata_refresh_api_requests"],
+            10,
+        )
+
+        self.assertEqual(
+            result["extraction_api_requests"],
+            10,
+        )
+
+        self.assertEqual(
+            result["api_requests_made"],
+            20,
+        )
+
+        self.assertFalse(result["production_approved"])
+
+        self.mock_refresh.assert_called_once_with(
+            self.registry_dir,
+            execute=True,
+        )
+
+        self.mock_live.assert_called_once_with(
+            registry_dir=self.refreshed_registry,
+            extraction_date=self.extraction_date,
+            min_coverage=75.0,
+            execute=True,
+            run_dir=self.live_run_dir,
+        )
+
+        self.mock_validate.assert_called_once_with(
+            manifest_path=self.live_manifest_path,
+            extraction_date=self.extraction_date,
+            expected_identities=self.identities,
+            min_coverage=75.0,
+        )
+
+        manifest = self.read_daily_manifest()
+
+        self.assertEqual(
+            manifest["status"],
+            "success",
+        )
+
+        self.assertIsNotNone(manifest["completed_at"])
+
+        for stage in manifest["stages"].values():
+            self.assertEqual(
+                stage["status"],
+                "success",
+            )
+
+    # ========================================================
+    # FAILURE HANDLING
+    # ========================================================
+
+    def test_refresh_failure_stops_live_pipeline(self):
+        self.mock_refresh.side_effect = RuntimeError("Metadata refresh failed.")
+
+        with self.assertRaises(RuntimeError):
+            self.run_pipeline(execute=True)
+
+        self.mock_live.assert_not_called()
+        self.mock_validate.assert_not_called()
+
+        manifest = self.read_daily_manifest()
+
+        self.assertEqual(
+            manifest["status"],
+            "failed",
+        )
+
+        self.assertEqual(
+            manifest["stages"]["metadata_refresh"]["status"],
+            "failed",
+        )
+
+        self.assertEqual(
+            manifest["stages"]["live_pipeline"]["status"],
+            "pending",
+        )
+
+        self.assertIsNone(manifest["api_requests_made"])
+
+    def test_refresh_returns_no_registry(self):
+        self.mock_refresh.return_value = None
+
+        with self.assertRaises(daily.DailyPipelineError):
+            self.run_pipeline(execute=True)
+
+        self.mock_live.assert_not_called()
+
+        manifest = self.read_daily_manifest()
+
+        self.assertEqual(
+            manifest["status"],
+            "failed",
+        )
+
+    def test_changed_sensor_identities_rejected(self):
+        changed = set(self.identities)
+        changed.pop()
+
+        self.mock_identities.side_effect = [
+            self.identities,
+            changed,
+        ]
+
+        with self.assertRaises(daily.DailyPipelineError):
+            self.run_pipeline(execute=True)
+
+        self.mock_live.assert_not_called()
+
+        manifest = self.read_daily_manifest()
+
+        self.assertEqual(
+            manifest["status"],
+            "failed",
+        )
+
+        self.assertEqual(
+            manifest["stages"]["metadata_refresh"]["status"],
+            "failed",
+        )
+
+    def test_live_pipeline_failure(self):
+        self.mock_live.side_effect = RuntimeError("Extraction failed.")
+
+        with self.assertRaises(RuntimeError):
+            self.run_pipeline(execute=True)
+
+        self.mock_validate.assert_not_called()
+
+        manifest = self.read_daily_manifest()
+
+        self.assertEqual(
+            manifest["status"],
+            "failed",
+        )
+
+        self.assertEqual(
+            manifest["stages"]["metadata_refresh"]["status"],
+            "success",
+        )
+
+        self.assertEqual(
+            manifest["stages"]["live_pipeline"]["status"],
+            "failed",
+        )
+
+        self.assertEqual(
+            manifest["metadata_refresh_api_requests"],
+            10,
+        )
+
+        self.assertIsNone(manifest["api_requests_made"])
+
+    def test_artifact_validation_failure(self):
+        self.create_live_fixture()
+
+        self.mock_validate.side_effect = daily.DailyPipelineError(
+            "Gold file integrity validation failed."
+        )
+
+        with self.assertRaises(daily.DailyPipelineError):
+            self.run_pipeline(execute=True)
+
+        manifest = self.read_daily_manifest()
+
+        self.assertEqual(
+            manifest["status"],
+            "failed",
+        )
+
+        self.assertEqual(
+            manifest["stages"]["artifact_validation"]["status"],
+            "failed",
+        )
+
+        self.assertEqual(
+            manifest["api_requests_made"],
+            20,
+        )
+
+        self.assertEqual(
+            manifest["live_run_manifest"],
+            str(self.live_manifest_path),
+        )
+
+    def test_keyboard_interrupt_recorded(self):
+        self.mock_refresh.side_effect = KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_pipeline(execute=True)
+
+        manifest = self.read_daily_manifest()
+
+        self.assertEqual(
+            manifest["status"],
+            "interrupted",
+        )
+
+        self.assertEqual(
+            manifest["stages"]["metadata_refresh"]["status"],
+            "interrupted",
+        )
+
+        self.assertIsNotNone(manifest["completed_at"])
+
+        self.mock_live.assert_not_called()
+
+    # ========================================================
+    # FILE INTEGRITY AND MANIFEST STORAGE
+    # ========================================================
+
+    def test_file_hash_validation(self):
+        path = self.root / "artifact.json"
+
+        path.write_text(
+            '{"value": 100}',
+            encoding="utf-8",
+        )
+
+        expected_hash = daily.sha256_file(path)
+
+        daily.verify_hash(
+            path,
+            expected_hash,
+        )
+
+        path.write_text(
+            '{"value": 999}',
+            encoding="utf-8",
+        )
+
+        with self.assertRaises(daily.DailyPipelineError):
+            daily.verify_hash(
+                path,
+                expected_hash,
+            )
+
+    def test_missing_artifact_rejected(self):
+        missing = self.root / "missing.json"
+
+        with self.assertRaises(daily.DailyPipelineError):
+            daily.read_json(missing)
+
+    def test_atomic_manifest_update(self):
+        path = self.daily_run_dir / "manifest.json"
+
+        daily.write_daily_manifest(
+            path,
+            {"status": "running"},
+        )
+
+        daily.write_daily_manifest(
+            path,
+            {"status": "success"},
+        )
+
+        self.assertEqual(
+            daily.read_json(path),
+            {"status": "success"},
+        )
+
+        self.assertEqual(
+            list(self.daily_run_dir.iterdir()),
+            [path],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
