@@ -64,6 +64,7 @@ jobs:
           python -m compileall -q \
             *.py \
             maintenance \
+            aws_integration \
             tests
 
       - name: Run complete automated test suite

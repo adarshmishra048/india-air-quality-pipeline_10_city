@@ -11,8 +11,14 @@ and generates daily PM2.5 summaries using a medallion architecture.
 The local Python development pipeline is operational, including daily
 orchestration, duplicate-run prevention, execution locking and recovery
 checks. GitHub Actions CI is operational on the public repository.
-The local suite passed 107 tests in a fresh environment; the corrected
-GitHub Actions workflow also completed successfully.
+The original 107-test suite passed in a fresh environment and the corrected
+GitHub Actions workflow completed successfully. The expanded suite of 197
+tests has passed locally, including 90 new AWS integration tests. Remote
+CI verification of the expanded suite is pending.
+
+A development-only S3 configuration, object-key builder and mock storage
+adapter are implemented and locally tested. They are not connected to the
+live extraction pipeline; real AWS uploads remain disabled.
 Cloud deployment, automated daily scheduling, PySpark processing,
 Delta Lake integration and dashboard development are planned.
 
@@ -58,6 +64,8 @@ It is not approved for production use.
 | PyProj        | Coordinate transformations |
 | JSON          | Local data storage         |
 | unittest      | Automated testing          |
+| unittest.mock | Simulated S3 requests and failures |
+| hashlib / base64 | SHA-256 payload integrity |
 | Git           | Version control            |
 | GitHub        | Source code repository     |
 | GitHub Actions | Continuous integration |
@@ -97,6 +105,23 @@ flowchart TD
     G --> I
 ```
 
+## Local S3 Integration Architecture
+
+```mermaid
+flowchart TD
+    A[Local JSON file or payload] --> B[Configuration validation]
+    B --> C[Partitioned S3 key builder]
+    C --> D[Prepare bytes and SHA-256 checksum]
+    D --> E[Dry-run summary]
+    D --> F[Conditional PutObject request]
+    F --> G[Local mock client]
+    G --> H[Simulated response and checksum validation]
+    D --> I[Real upload blocked]
+```
+
+This is a separate local development component, not an active cloud
+pipeline. No boto3 dependency, AWS credentials or bucket is required.
+
 ## Planned Cloud Architecture
 
 ```mermaid
@@ -115,6 +140,80 @@ flowchart TD
 Cloud services will be evaluated against available free-tier
 limits before deployment. Billing alarms are planned but are not hard
 spending caps. No cloud resources are deployed yet.
+
+## Development-only Amazon S3 Integration
+
+### Configuration and safety
+
+The version-controlled `config/aws.json` contains non-secret settings:
+
+| Setting | Value |
+| --- | --- |
+| Environment | `development` |
+| Region | `ap-south-1` |
+| Bucket name | `null` (unassigned) |
+| Storage class | `STANDARD` |
+| Server-side encryption request | `AES256` (SSE-S3) |
+| Raw prefix | `raw/openaq` |
+| Metadata prefix | `metadata` |
+| Overwrite allowed | `false` |
+| Production enabled | `false` |
+| Cloud execution enabled | `false` |
+
+The configuration loader rejects unsupported settings and unsafe flags.
+The real upload method raises `CloudExecutionDisabledError`. These local
+checks do not establish AWS permissions or enforce bucket-side policies.
+
+### Object key layout
+
+The key builder validates dates, supported cities, PM2.5, positive sensor
+and page identifiers, run identifiers and allowed key characters. Bucket
+names follow the project convention `india-air-quality-raw-<unique-suffix>`.
+The following paths illustrate the planned layout (identifiers are examples):
+
+```text
+raw/openaq/measurements/parameter=pm25/date=2026-12-21/city=delhi/sensor_id=12234778/run_id=20261222T073221908337Z_6a353d9f93f5/page_0001.json
+raw/openaq/sensor_metadata/date=2026-12-22/city=delhi/sensor_id=12234778/run_id=20261222T073221908337Z_6a353d9f93f5/metadata.json
+metadata/extraction_manifests/date=2026-12-21/run_id=20261222T073221908337Z_6a353d9f93f5/manifest.json
+metadata/daily_pipeline_runs/date=2026-12-21/run_id=20261222T073221908337Z_6a353d9f93f5/manifest.json
+metadata/registry_snapshots/date=2026-12-22/run_id=20261222T073221908337Z_6a353d9f93f5/sensors.json
+```
+
+Registry snapshots currently support `cities.json`, `locations.json` and
+`sensors.json`. Dates use UTC conventions. Key generation is deterministic;
+different pages and run IDs produce distinct keys. Compatibility with all
+existing extraction artifacts must be checked before pipeline integration.
+
+### Payload integrity and conditional writes
+
+- `prepare_bytes` and `prepare_file` preserve input bytes while validating UTF-8 JSON.
+- `prepare_json` serializes Python payloads deterministically; it does not preserve original HTTP response bytes.
+- SHA-256 is calculated in hexadecimal and Base64 formats, with payload size recorded.
+- Prepared uploads are revalidated before dry runs or request construction.
+- Requests include `ContentType`, `ContentLength`, `StorageClass`, `ServerSideEncryption`, `ChecksumAlgorithm`, `ChecksumSHA256` and `IfNoneMatch: *`.
+- Conditional creation is intended to prevent overwriting existing objects; simulated HTTP 412 responses raise `S3ObjectAlreadyExistsError`.
+- Simulated HTTP 409 conflicts, permission failures, network failures and invalid responses are rejected without automatic retry.
+- Simulated success requires HTTP 200 and a matching returned checksum.
+
+These tests verify local request construction and response handling, not
+actual S3 behavior. Conditional creation does not prevent deletion or
+modification by other clients. Trusted local mocks must not wrap real AWS
+clients. Bucket-side security, concurrency and checksum enforcement remain
+unverified.
+
+### Run local AWS demonstrations
+
+From the project root:
+
+```bash
+python -m aws_integration.s3_config
+python -m aws_integration.s3_keys
+python -m aws_integration.s3_storage
+```
+
+The demonstrations require no AWS credentials and create no cloud resources.
+The storage demonstration performs one simulated request. No actual AWS
+upload is performed.
 
 ## Medallion Architecture
 
@@ -154,7 +253,13 @@ india-air-quality-pipeline/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
+├── aws_integration/
+│   ├── __init__.py
+│   ├── s3_config.py
+│   ├── s3_keys.py
+│   └── s3_storage.py
 ├── config/
+│   ├── aws.json
 │   ├── cities.json
 │   ├── city_coordinates.json
 │   ├── locations.json
@@ -177,6 +282,9 @@ india-air-quality-pipeline/
 │   ├── test_pipeline_replay_orchestrator.py
 │   ├── test_raw_storage_v2.py
 │   ├── test_refresh_pilot_sensor_metadata.py
+│   ├── test_s3_config.py
+│   ├── test_s3_keys.py
+│   ├── test_s3_storage.py
 │   └── test_silver_batch_processing.py
 ├── data/                              # Local, ignored by Git
 │   ├── bronze/
@@ -438,8 +546,8 @@ Current verified test results:
 
 | Metric          | Result |
 | --------------- | ------ |
-| Automated tests | 107    |
-| Passed          | 107    |
+| Automated tests | 197    |
+| Passed          | 197    |
 | Failed          | 0      |
 | Success rate    | 100%   |
 
@@ -459,11 +567,26 @@ and raw response preservation.
 | Offline replay | 7 |
 | Metadata refresh | 7 |
 | Silver processing | 8 |
-| **Total** | **107** |
+| AWS configuration | 24 |
+| S3 object keys | 30 |
+| S3 storage adapter | 36 |
+| **Total** | **197** |
 
-The suite passed in a fresh virtual environment created from committed
-files, without an OpenAQ API key or existing local datasets. The standalone
-validation scripts are not included in the 107 unittest count.
+The original 107 tests passed in a fresh virtual environment created from
+committed files, without an OpenAQ API key or existing local datasets.
+The expanded 197-test suite passed locally on December 23, 2026 (0.332 seconds
+in the reported run). Fresh-clone and remote CI verification of the expanded
+suite are pending. Standalone validation scripts are not included in the count.
+
+Run the AWS-specific tests independently:
+
+```bash
+python -m unittest tests.test_s3_config tests.test_s3_keys tests.test_s3_storage -v
+```
+
+The 90 AWS-specific tests cover configuration safety, deterministic key
+construction, payload integrity, conditional request parameters, simulated
+failures and blocked real uploads.
 
 ## Continuous Integration
 
@@ -480,12 +603,15 @@ Workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 | Concurrency | Cancel superseded runs in the same workflow/ref group |
 
 CI checks environment isolation, installs dependencies, runs `pip check`,
-compiles Python source and executes the complete unittest suite. No OpenAQ
+compiles Python source (including `aws_integration/`) and executes the
+complete unittest suite. No OpenAQ
 credentials or AWS resources are required. The runner is pinned to Ubuntu
 24.04 because the initial Ubuntu 26.04 runner could not install Python
 3.14.4. The corrected workflow succeeded in 33 seconds (run #2,
 commit `88424ad`). The detailed remote test count has not been separately
 inspected; 107 tests were verified locally in the fresh environment.
+The updated workflow is expected to discover all 197 tests automatically;
+its remote execution is pending.
 
 [View workflow runs](https://github.com/adarshmishra048/india-air-quality-pipeline_10_city/actions)
 
@@ -516,9 +642,13 @@ inspected; 107 tests were verified locally in the fresh environment.
 - [x] Independent-process concurrency testing
 - [x] Fresh environment regression validation
 - [x] GitHub Actions CI
+- [x] Local AWS development configuration and validation
+- [x] S3 partitioned object key builder
+- [x] Local S3 storage adapter and mock tests
+- [ ] Expanded GitHub Actions CI verification
 - [ ] AWS billing monitoring
 - [ ] AWS Lambda integration
-- [ ] Amazon S3 integration
+- [ ] Actual Amazon S3 deployment and live extraction integration
 - [ ] Automated daily scheduling
 - [ ] Databricks integration
 - [ ] PySpark transformations
@@ -539,7 +669,10 @@ inspected; 107 tests were verified locally in the fresh environment.
 - Offline replay can create additional output artifacts.
 - Freshness and coverage thresholds are development policies, not
   production approval.
-- Cloud infrastructure is not deployed.
+- Cloud infrastructure is not deployed; AWS account and billing safety checks remain unresolved.
+- S3 storage is mock-only and not connected to the live extractor.
+- Bucket policies, public access blocking, real checksum verification and conditional writes have not been tested in AWS.
+- Expanded remote CI verification remains pending.
 - Automated production monitoring is not implemented.
 - The project is intended for learning and development.
 
@@ -565,6 +698,19 @@ The repository excludes:
 - Local backup archives.
 
 GitHub stores the source code, not a complete backup of local data.
+
+## Cloud Deployment Readiness
+
+Deployment remains on hold until account access and billing monitoring
+are resolved. The intended approach is to verify free-plan eligibility,
+service limits, budget notifications and billing alarms before creating
+resources. Budgets and alarms are notifications, not guaranteed spending caps.
+
+Before enabling cloud execution, verify the actual bucket configuration,
+public access blocking, least-privilege permissions, encryption, conditional
+writes, checksum handling, and compatibility with existing extraction
+manifests. Lambda packaging, scheduling and Databricks integration remain
+future work. No paid-plan upgrade is assumed.
 
 ## Author
 

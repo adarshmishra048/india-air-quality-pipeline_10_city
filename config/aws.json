@@ -1,0 +1,21 @@
+{
+  "environment": "development",
+  "region": "ap-south-1",
+  "s3": {
+    "bucket_name": null,
+    "storage_class": "STANDARD",
+    "server_side_encryption": "AES256",
+    "raw_prefix": "raw/openaq",
+    "metadata_prefix": "metadata",
+    "allow_overwrite": false
+  },
+  "pipeline": {
+    "source": "openaq",
+    "timezone": "UTC",
+    "parameters": ["pm25"],
+    "production_enabled": false
+  },
+  "safety": {
+    "cloud_execution_enabled": false
+  }
+}
