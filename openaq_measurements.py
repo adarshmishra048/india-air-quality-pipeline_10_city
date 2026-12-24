@@ -109,11 +109,19 @@ def calculate_retry_delay(response, attempt):
             ) from error
 
 
+def check_execution_budget(execution_guard, required_ms):
+    """Ask the caller to raise if the remaining budget is insufficient."""
+    if execution_guard is not None:
+        execution_guard(required_ms)
+
+
 def request_page(
     session,
     url,
     params,
     request_stats,
+    *,
+    execution_guard=None,
 ):
     """Request one API page with bounded retries."""
 
@@ -122,7 +130,11 @@ def request_page(
         response = None
 
         # Pace every request, including retries.
+        check_execution_budget(
+            execution_guard, int(REQUEST_DELAY_SECONDS * 1000) + 90000
+        )
         time.sleep(REQUEST_DELAY_SECONDS)
+        check_execution_budget(execution_guard, 90000)
 
         request_stats["api_requests_made"] += 1
 
@@ -151,6 +163,10 @@ def request_page(
 
             print(f"Network error. Retrying in " f"{delay:.1f} seconds.")
 
+            check_execution_budget(
+                execution_guard,
+                int(delay * 1000 + 0.999) + int(REQUEST_DELAY_SECONDS * 1000) + 90000,
+            )
             time.sleep(delay)
 
             continue
@@ -188,6 +204,10 @@ def request_page(
 
             print(f"HTTP {status_code}. " f"Retrying in {delay:.1f} seconds.")
 
+            check_execution_budget(
+                execution_guard,
+                int(delay * 1000 + 0.999) + int(REQUEST_DELAY_SECONDS * 1000) + 90000,
+            )
             time.sleep(delay)
 
             continue
@@ -212,6 +232,10 @@ def fetch_sensor_measurements(
     datetime_from,
     datetime_to,
     limit=100,
+    *,
+    raw_storage_callback=None,
+    session_factory=None,
+    execution_guard=None,
 ):
 
     if type(sensor_id) is not int or sensor_id <= 0:
@@ -219,6 +243,18 @@ def fetch_sensor_measurements(
 
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("Page limit must be an integer from 1 to 100.")
+
+    if raw_storage_callback is not None and not callable(raw_storage_callback):
+        raise ValueError("Raw storage callback must be callable.")
+
+    if session_factory is not None and not callable(session_factory):
+        raise ValueError("Session factory must be callable.")
+
+    if execution_guard is not None and not callable(execution_guard):
+        raise ValueError("Execution guard must be callable.")
+
+    if session_factory is None:
+        session_factory = create_session
 
     url = f"{API_BASE_URL}/sensors/" f"{sensor_id}/measurements"
 
@@ -249,7 +285,8 @@ def fetch_sensor_measurements(
 
     try:
 
-        with create_session() as session:
+        check_execution_budget(execution_guard, 90000)
+        with session_factory() as session:
 
             while True:
 
@@ -268,15 +305,36 @@ def fetch_sensor_measurements(
                     url,
                     params,
                     request_stats,
+                    **(
+                        {"execution_guard": execution_guard}
+                        if execution_guard is not None
+                        else {}
+                    ),
                 )
 
                 try:
 
                     # Archive successful response before parsing.
-                    saved_path = save_raw_response(
-                        response,
-                        sensor_id,
-                    )
+                    if raw_storage_callback is None:
+
+                        saved_path = save_raw_response(
+                            response,
+                            sensor_id,
+                        )
+
+                    else:
+
+                        saved_path = raw_storage_callback(
+                            response,
+                            sensor_id,
+                            page,
+                        )
+
+                        if type(saved_path) is not str or not saved_path.strip():
+                            raise ValueError(
+                                "Raw storage callback must return "
+                                "a non-empty storage reference."
+                            )
 
                     raw_file_paths.append(str(saved_path))
 

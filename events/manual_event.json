@@ -1,0 +1,8 @@
+{
+  "event_version": "1.0",
+  "trigger": "manual",
+  "source": "developer",
+  "extraction_date": "2026-12-21",
+  "parameter": "pm25",
+  "execution_mode": "simulation"
+}

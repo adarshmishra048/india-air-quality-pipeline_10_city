@@ -1,0 +1,8 @@
+{
+  "event_version": "1.0",
+  "trigger": "scheduled",
+  "source": "aws.scheduler",
+  "scheduled_time": "2026-12-24T02:00:00Z",
+  "parameter": "pm25",
+  "execution_mode": "simulation"
+}

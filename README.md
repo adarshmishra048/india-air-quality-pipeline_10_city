@@ -11,19 +11,18 @@ and generates daily PM2.5 summaries using a medallion architecture.
 The local Python development pipeline is operational, including daily
 orchestration, duplicate-run prevention, execution locking and recovery
 checks. GitHub Actions CI is operational on the public repository.
-The original 107-test suite passed in a fresh environment and the corrected
-GitHub Actions workflow completed successfully. The expanded suite of 197
-tests has passed locally, including 90 new AWS integration tests. Remote
-CI verification of the expanded suite is pending.
+The 197-test S3 milestone passed remote CI. The expanded 423-test suite
+passed locally on December 24, 2026; remote verification is pending.
 
-A development-only S3 configuration, object-key builder and mock storage
-adapter are implemented and locally tested. They are not connected to the
-live extraction pipeline; real AWS uploads remain disabled.
-Cloud deployment, automated daily scheduling, PySpark processing,
-Delta Lake integration and dashboard development are planned.
+Development-only S3 configuration, object-key generation and mock storage
+are implemented. Lambda configuration, event validation, handler planning,
+registry validation and mock measurement ingestion are implemented and tested.
+The handler is not yet connected to the ingestion engine or S3 adapter.
+Real AWS uploads, Lambda scheduling and live Lambda API requests remain disabled.
 
-This project currently uses a development-only sensor registry.
-It is not approved for production use.
+Cloud deployment, PySpark processing, Delta Lake integration and dashboard
+development are planned. The sensor registry is development-only; this
+project is not approved for production use.
 
 ## Project Objectives
 
@@ -55,26 +54,26 @@ It is not approved for production use.
 
 ### Currently Implemented
 
-| Technology    | Purpose                    |
-| ------------- | -------------------------- |
-| Python        | Pipeline development       |
-| OpenAQ API v3 | Air quality data source    |
-| Requests      | HTTP communication         |
-| Shapely       | Spatial analysis           |
-| PyProj        | Coordinate transformations |
-| JSON          | Local data storage         |
-| unittest      | Automated testing          |
-| unittest.mock | Simulated S3 requests and failures |
-| hashlib / base64 | SHA-256 payload integrity |
-| Git           | Version control            |
-| GitHub        | Source code repository     |
-| GitHub Actions | Continuous integration |
-| Linux `fcntl` | Local execution locking |
+| Technology       | Purpose                                                 |
+| ---------------- | ------------------------------------------------------- |
+| Python           | Pipeline development                                    |
+| OpenAQ API v3    | Air quality data source                                 |
+| Requests         | HTTP communication                                      |
+| Shapely          | Spatial analysis                                        |
+| PyProj           | Coordinate transformations                              |
+| JSON             | Local data storage                                      |
+| unittest         | Automated testing                                       |
+| unittest.mock    | Simulated HTTP, Lambda and S3 dependencies and failures |
+| hashlib / base64 | SHA-256 payload integrity                               |
+| Git              | Version control                                         |
+| GitHub           | Source code repository                                  |
+| GitHub Actions   | Continuous integration                                  |
+| Linux `fcntl`    | Local execution locking                                 |
 
 ### Planned Technologies
 
-- AWS Lambda
-- Amazon EventBridge
+- AWS Lambda deployment (local simulation implemented)
+- Amazon EventBridge Scheduler
 - Amazon S3
 - Amazon CloudWatch and AWS billing alarms
 - Databricks
@@ -126,7 +125,7 @@ pipeline. No boto3 dependency, AWS credentials or bucket is required.
 
 ```mermaid
 flowchart TD
-    A[Amazon EventBridge] --> B[AWS Lambda]
+    A[Amazon EventBridge Scheduler] --> B[AWS Lambda]
     C[OpenAQ API] --> B
     B --> D[Amazon S3 Raw Storage]
     D --> E[Databricks PySpark]
@@ -147,18 +146,18 @@ spending caps. No cloud resources are deployed yet.
 
 The version-controlled `config/aws.json` contains non-secret settings:
 
-| Setting | Value |
-| --- | --- |
-| Environment | `development` |
-| Region | `ap-south-1` |
-| Bucket name | `null` (unassigned) |
-| Storage class | `STANDARD` |
-| Server-side encryption request | `AES256` (SSE-S3) |
-| Raw prefix | `raw/openaq` |
-| Metadata prefix | `metadata` |
-| Overwrite allowed | `false` |
-| Production enabled | `false` |
-| Cloud execution enabled | `false` |
+| Setting                        | Value               |
+| ------------------------------ | ------------------- |
+| Environment                    | `development`       |
+| Region                         | `ap-south-1`        |
+| Bucket name                    | `null` (unassigned) |
+| Storage class                  | `STANDARD`          |
+| Server-side encryption request | `AES256` (SSE-S3)   |
+| Raw prefix                     | `raw/openaq`        |
+| Metadata prefix                | `metadata`          |
+| Overwrite allowed              | `false`             |
+| Production enabled             | `false`             |
+| Cloud execution enabled        | `false`             |
 
 The configuration loader rejects unsupported settings and unsafe flags.
 The real upload method raises `CloudExecutionDisabledError`. These local
@@ -215,6 +214,155 @@ The demonstrations require no AWS credentials and create no cloud resources.
 The storage demonstration performs one simulated request. No actual AWS
 upload is performed.
 
+## Development-only Lambda Integration
+
+### Local simulation architecture
+
+```mermaid
+flowchart TD
+    A[Scheduled or manual sample event] --> B[Handler validation and execution plan]
+    B --> C[Execution identity and budget]
+    D[Development registry] --> E[Registry and freshness validation]
+    E --> F[Mock ingestion engine]
+    G[Injected HTTP session] --> F
+    F --> H[Injected raw storage callback]
+    F --> I[In-memory extraction manifest]
+    C -. Planned connection .-> F
+    H -. Planned integration .-> J[S3 storage adapter]
+```
+
+The handler currently validates and plans execution only. Registry loading
+and measurement ingestion are separately callable components. Lambda is
+intended for raw ingestion, not Bronze/Silver/Gold transformations.
+
+### Configuration and safety
+
+Non-secret settings in `config/lambda.json`:
+
+| Setting                          | Value                                       |
+| -------------------------------- | ------------------------------------------- |
+| Environment                      | `development`                               |
+| Function name                    | `india-air-quality-ingestion`               |
+| Proposed runtime                 | `python3.14`                                |
+| Architecture                     | `x86_64`                                    |
+| Region                           | `ap-south-1`                                |
+| Memory                           | 256 MB                                      |
+| Timeout                          | 300 seconds                                 |
+| Ephemeral storage                | 512 MB                                      |
+| Planned schedule                 | `cron(0 2 * * ? *)` (02:00 UTC / 07:30 IST) |
+| Schedule enabled                 | `false`                                     |
+| Parameter                        | `pm25`                                      |
+| Page limit                       | 100                                         |
+| Maximum sensors                  | 10                                          |
+| Date policy                      | `previous_completed_utc_day`                |
+| Minimum remaining execution time | 90000 ms                                    |
+| Production enabled               | `false`                                     |
+| Cloud execution enabled          | `false`                                     |
+| Live API requests enabled        | `false`                                     |
+| Execution coordination required  | `true`                                      |
+
+Configuration validation rejects unexpected fields, incorrect types and
+unsafe settings. Runtime availability and resource sizing are not yet
+verified in AWS.
+
+### Event contracts
+
+Scheduled simulation (`events/scheduled_event.json`):
+
+```json
+{
+  "event_version": "1.0",
+  "trigger": "scheduled",
+  "source": "aws.scheduler",
+  "scheduled_time": "2026-12-24T02:00:00Z",
+  "parameter": "pm25",
+  "execution_mode": "simulation"
+}
+```
+
+Manual simulation (`events/manual_event.json`):
+
+```json
+{
+  "event_version": "1.0",
+  "trigger": "manual",
+  "source": "developer",
+  "extraction_date": "2026-12-21",
+  "parameter": "pm25",
+  "execution_mode": "simulation"
+}
+```
+
+Scheduled events select the previous completed UTC day relative to the
+scheduled timestamp, preserving the extraction window across retries.
+Manual events require an explicit completed UTC date. Current and future
+extraction dates are rejected. Source labels are not authentication.
+The sample events are local fixtures, not deployed scheduler definitions.
+
+### Execution identity and deadline protection
+
+- Logical execution key: `openaq:development:pm25:2026-12-23` (example).
+- Each attempt receives a distinct timestamp-and-UUID-derived run ID.
+- The Lambda context provides remaining execution time.
+- Execution guards check the budget before requests and retry waits.
+- A 90-second minimum reserve is used by the current development configuration.
+- Insufficient remaining time stops extraction; subsequent sensors are not processed.
+
+Logical identity does not implement distributed deduplication. Coordination
+is required by configuration but has not been implemented. Deadline checks
+are cooperative and do not guarantee completion of in-flight operations.
+
+### Registry and measurement ingestion
+
+The Lambda registry wrapper requires a validated development pilot registry,
+all ten expected cities, one eligible PM2.5 sensor per city, standard units
+(`µg/m³`) and recent metadata. Production-enabled sensors and locations
+are rejected. Historical fixtures may use their recorded freshness reference
+time for offline simulation only; live execution requires current freshness.
+
+`fetch_sensor_measurements()` accepts optional keyword-only dependencies:
+
+- `session_factory`: injected HTTP session factory.
+- `raw_storage_callback`: receives the response, sensor ID and page number;
+  returns a nonempty string identifying the archived response.
+- `execution_guard`: raises when the remaining execution budget is insufficient.
+
+Default local extraction retains its original session and raw-file behavior.
+The Lambda ingestion engine requires trusted local mocks for HTTP and storage.
+Mocks are not a security sandbox and must not wrap live clients.
+
+The engine stops on extraction failure or interruption, preserves available
+partial extraction metadata and marks remaining sensors `not_processed`.
+A successful empty response is recorded as `no_data` and does not stop the run.
+
+### Extraction manifests
+
+`build_extraction_manifest(records, run_id=...)` constructs a JSON-serializable
+manifest without writing files. It preserves an explicit run ID, copies input
+records and reconciles sensor statuses, measurement counts and retrieved pages.
+Unknown request counts remain unknown rather than being reported as zero.
+
+`save_extraction_manifest()` retains local persistence and exclusive file
+creation. Overwrite protection is not crash-atomic persistence. The existing
+`raw_file_paths` field is retained; cloud object references will require
+compatibility work with local downstream readers.
+
+### Run local Lambda demonstrations
+
+```bash
+python -m aws_integration.lambda_config
+python -m aws_integration.lambda_event --event events/scheduled_event.json
+python -m aws_integration.lambda_handler --event events/manual_event.json
+```
+
+The handler demonstration returns a validated simulation plan, not an actual
+extraction. No AWS credentials, OpenAQ API key or cloud resources are needed.
+
+A separate local ten-city ingestion simulation using synthetic responses
+completed with 10 successful sensors, 20 measurements, 10 retrieved pages,
+10 simulated HTTP requests and 10 mock storage objects. These are test data,
+not observed air quality measurements or actual S3 objects.
+
 ## Medallion Architecture
 
 ### Bronze Layer
@@ -255,6 +403,11 @@ india-air-quality-pipeline/
 │       └── ci.yml
 ├── aws_integration/
 │   ├── __init__.py
+│   ├── lambda_config.py
+│   ├── lambda_event.py
+│   ├── lambda_handler.py
+│   ├── lambda_ingestion.py
+│   ├── lambda_registry.py
 │   ├── s3_config.py
 │   ├── s3_keys.py
 │   └── s3_storage.py
@@ -262,8 +415,12 @@ india-air-quality-pipeline/
 │   ├── aws.json
 │   ├── cities.json
 │   ├── city_coordinates.json
+│   ├── lambda.json
 │   ├── locations.json
 │   └── sensors.json
+├── events/
+│   ├── manual_event.json
+│   └── scheduled_event.json
 ├── maintenance/
 │   ├── Location discovery utilities
 │   ├── Boundary validation utilities
@@ -274,7 +431,14 @@ india-air-quality-pipeline/
 │   ├── __init__.py
 │   ├── test_daily_pipeline_orchestrator.py
 │   ├── test_duplicate_detection.py
+│   ├── test_extraction_manifest.py
 │   ├── test_gold_batch_processing.py
+│   ├── test_lambda_config.py
+│   ├── test_lambda_event.py
+│   ├── test_lambda_handler.py
+│   ├── test_lambda_ingestion.py
+│   ├── test_lambda_registry.py
+│   ├── test_openaq_injection.py
 │   ├── test_live_pipeline_orchestrator.py
 │   ├── test_pipeline_concurrency.py
 │   ├── test_pipeline_lock.py
@@ -546,37 +710,45 @@ Current verified test results:
 
 | Metric          | Result |
 | --------------- | ------ |
-| Automated tests | 197    |
-| Passed          | 197    |
+| Automated tests | 423    |
+| Passed          | 423    |
 | Failed          | 0      |
 | Success rate    | 100%   |
 
 Additional validation scripts cover duplicate classification
 and raw response preservation.
 
-### Test coverage
+### Test inventory
 
-| Test group | Tests |
-| --- | ---: |
-| Daily orchestration | 20 |
-| Gold processing | 12 |
-| Live orchestration | 8 |
-| Independent-process concurrency | 5 |
-| Execution locking | 10 |
-| Recovery protection | 30 |
-| Offline replay | 7 |
-| Metadata refresh | 7 |
-| Silver processing | 8 |
-| AWS configuration | 24 |
-| S3 object keys | 30 |
-| S3 storage adapter | 36 |
-| **Total** | **197** |
+| Test group                      |   Tests |
+| ------------------------------- | ------: |
+| Daily orchestration             |      20 |
+| Gold processing                 |      12 |
+| Live orchestration              |       8 |
+| Independent-process concurrency |       5 |
+| Execution locking               |      10 |
+| Recovery protection             |      30 |
+| Offline replay                  |       7 |
+| Metadata refresh                |       7 |
+| Silver processing               |       8 |
+| AWS configuration               |      24 |
+| S3 object keys                  |      30 |
+| S3 storage adapter              |      36 |
+| Lambda configuration            |      41 |
+| Lambda event validation         |      50 |
+| Lambda handler                  |      50 |
+| OpenAQ dependency injection     |       8 |
+| Lambda ingestion                |      26 |
+| Lambda registry                 |      23 |
+| Extraction manifest             |      28 |
+| **Total**                       | **423** |
 
-The original 107 tests passed in a fresh virtual environment created from
-committed files, without an OpenAQ API key or existing local datasets.
-The expanded 197-test suite passed locally on December 23, 2026 (0.332 seconds
-in the reported run). Fresh-clone and remote CI verification of the expanded
-suite are pending. Standalone validation scripts are not included in the count.
+The original 107 tests passed in a fresh virtual environment without an
+OpenAQ API key or existing local datasets. The 197-test milestone passed
+remote CI. The complete 423-test suite passed locally on December 24, 2026
+in 0.413 seconds, with project-wide compilation and dependency checks also
+passing. Remote CI verification of the latest changes is pending.
+Standalone validation scripts are not included in the count.
 
 Run the AWS-specific tests independently:
 
@@ -588,30 +760,42 @@ The 90 AWS-specific tests cover configuration safety, deterministic key
 construction, payload integrity, conditional request parameters, simulated
 failures and blocked real uploads.
 
+Run the Lambda and extraction-specific tests independently:
+
+```bash
+python -m unittest tests.test_lambda_config tests.test_lambda_event \
+    tests.test_lambda_handler tests.test_lambda_ingestion \
+    tests.test_lambda_registry tests.test_openaq_injection \
+    tests.test_extraction_manifest -v
+```
+
+These 226 additional tests exercise configuration, events, planning,
+registry wrapper validation, injected HTTP and storage dependencies,
+execution guards, fail-fast behavior and manifest reconciliation.
+They do not establish live cloud behavior or measure code coverage.
+
 ## Continuous Integration
 
 Workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 
-| Setting | Configuration |
-| --- | --- |
-| Triggers | Push, pull request, manual dispatch |
-| Runner | Ubuntu 24.04 (standard GitHub-hosted runner) |
-| Python | 3.14.4 |
-| Dependencies | `requirements.txt` with pip caching |
-| Permissions | Read-only repository contents |
-| Timeout | 10 minutes |
-| Concurrency | Cancel superseded runs in the same workflow/ref group |
+| Setting      | Configuration                                         |
+| ------------ | ----------------------------------------------------- |
+| Triggers     | Push, pull request, manual dispatch                   |
+| Runner       | Ubuntu 24.04 (standard GitHub-hosted runner)          |
+| Python       | 3.14.4                                                |
+| Dependencies | `requirements.txt` with pip caching                   |
+| Permissions  | Read-only repository contents                         |
+| Timeout      | 10 minutes                                            |
+| Concurrency  | Cancel superseded runs in the same workflow/ref group |
 
 CI checks environment isolation, installs dependencies, runs `pip check`,
 compiles Python source (including `aws_integration/`) and executes the
-complete unittest suite. No OpenAQ
-credentials or AWS resources are required. The runner is pinned to Ubuntu
-24.04 because the initial Ubuntu 26.04 runner could not install Python
-3.14.4. The corrected workflow succeeded in 33 seconds (run #2,
-commit `88424ad`). The detailed remote test count has not been separately
-inspected; 107 tests were verified locally in the fresh environment.
-The updated workflow is expected to discover all 197 tests automatically;
-its remote execution is pending.
+complete unittest suite. No OpenAQ credentials or AWS resources are required.
+The runner is pinned to Ubuntu 24.04 because the initial Ubuntu 26.04 runner
+could not install Python 3.14.4. The 197-test S3 milestone passed workflow
+run #4 (attempt 2). The existing discovery command is expected to discover
+all 423 tests after the latest changes are pushed. Remote verification of
+that suite remains pending.
 
 [View workflow runs](https://github.com/adarshmishra048/india-air-quality-pipeline_10_city/actions)
 
@@ -645,9 +829,20 @@ its remote execution is pending.
 - [x] Local AWS development configuration and validation
 - [x] S3 partitioned object key builder
 - [x] Local S3 storage adapter and mock tests
-- [ ] Expanded GitHub Actions CI verification
+- [x] Remote CI verification of 197-test S3 milestone
+- [x] Lambda configuration and event validation
+- [x] Lambda handler simulation planning
+- [x] Injectable OpenAQ HTTP and raw storage dependencies
+- [x] Cooperative extraction deadline protection
+- [x] In-memory extraction manifest construction
+- [x] Lambda development registry and mock ingestion engine
+- [x] Complete 423-test local regression suite
+- [ ] Remote CI verification of 423-test milestone
 - [ ] AWS billing monitoring
-- [ ] AWS Lambda integration
+- [ ] Lambda–S3 adapter integration
+- [ ] Handler integration, structured logging and full mocked execution
+- [ ] Distributed execution coordination
+- [ ] Actual AWS Lambda deployment
 - [ ] Actual Amazon S3 deployment and live extraction integration
 - [ ] Automated daily scheduling
 - [ ] Databricks integration
@@ -672,7 +867,13 @@ its remote execution is pending.
 - Cloud infrastructure is not deployed; AWS account and billing safety checks remain unresolved.
 - S3 storage is mock-only and not connected to the live extractor.
 - Bucket policies, public access blocking, real checksum verification and conditional writes have not been tested in AWS.
-- Expanded remote CI verification remains pending.
+- Remote CI verification of the 423-test milestone remains pending.
+- Lambda ingestion is simulation-only; the handler does not invoke it yet.
+- Sensor metadata refresh and registry packaging for Lambda remain pending.
+- Cooperative deadline checks do not bound every in-flight operation.
+- Distributed execution coordination and durable cloud recovery are not implemented.
+- Local extraction manifest writes are not crash-atomic.
+- Cloud object references are not yet supported by local downstream readers.
 - Automated production monitoring is not implemented.
 - The project is intended for learning and development.
 
@@ -709,7 +910,10 @@ resources. Budgets and alarms are notifications, not guaranteed spending caps.
 Before enabling cloud execution, verify the actual bucket configuration,
 public access blocking, least-privilege permissions, encryption, conditional
 writes, checksum handling, and compatibility with existing extraction
-manifests. Lambda packaging, scheduling and Databricks integration remain
+manifests. Complete Lambda–S3 integration, handler wiring, distributed
+coordination, registry packaging, secret handling, structured logging and
+failure recovery before enabling scheduling. Verify runtime availability,
+actual execution duration and service costs. Databricks integration remains
 future work. No paid-plan upgrade is assumed.
 
 ## Author

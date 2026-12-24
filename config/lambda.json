@@ -1,0 +1,31 @@
+{
+  "environment": "development",
+  "function": {
+    "name": "india-air-quality-ingestion",
+    "runtime": "python3.14",
+    "architecture": "x86_64",
+    "region": "ap-south-1",
+    "memory_mb": 256,
+    "timeout_seconds": 300,
+    "ephemeral_storage_mb": 512
+  },
+  "schedule": {
+    "enabled": false,
+    "expression": "cron(0 2 * * ? *)",
+    "timezone": "UTC"
+  },
+  "extraction": {
+    "source": "openaq",
+    "parameter": "pm25",
+    "page_limit": 100,
+    "max_sensors": 10,
+    "date_policy": "previous_completed_utc_day",
+    "minimum_remaining_time_ms": 90000
+  },
+  "safety": {
+    "production_enabled": false,
+    "cloud_execution_enabled": false,
+    "live_api_requests_enabled": false,
+    "require_execution_coordination": true
+  }
+}
