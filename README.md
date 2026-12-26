@@ -8,21 +8,11 @@ and generates daily PM2.5 summaries using a medallion architecture.
 
 ## Project Status
 
-The local Python development pipeline is operational, including daily
-orchestration, duplicate-run prevention, execution locking and recovery
-checks. GitHub Actions CI is operational on the public repository.
-The 197-test S3 milestone passed remote CI. The expanded 423-test suite
-passed locally on December 24, 2026; remote verification is pending.
+As of December 26, 2026, the local Python pipeline supports daily orchestration, locking, recovery checks and Bronze/Silver/Gold processing. The latest local regression suite passed **2,449 tests and 383 subtests** in 2.99 seconds. Dependency and compilation checks passed; remote CI for this revision is pending.
 
-Development-only S3 configuration, object-key generation and mock storage
-are implemented. Lambda configuration, event validation, handler planning,
-registry validation and mock measurement ingestion are implemented and tested.
-The handler is not yet connected to the ingestion engine or S3 adapter.
-Real AWS uploads, Lambda scheduling and live Lambda API requests remain disabled.
+Supabase Storage is the current development cloud provider while AWS account and billing issues remain unresolved. Five live synthetic S3 compatibility scenarios passed, both automatic Telegram notifications were delivered, and the local JSON report was saved. Normal cloud reads, writes and production ingestion remain disabled. Real OpenAQ-to-Supabase ingestion, quota monitoring, scheduling, Databricks and the dashboard are pending.
 
-Cloud deployment, PySpark processing, Delta Lake integration and dashboard
-development are planned. The sensor registry is development-only; this
-project is not approved for production use.
+The sensor registry remains development-only; this project is not approved for production use.
 
 ## Project Objectives
 
@@ -54,28 +44,30 @@ project is not approved for production use.
 
 ### Currently Implemented
 
-| Technology       | Purpose                                                 |
-| ---------------- | ------------------------------------------------------- |
-| Python           | Pipeline development                                    |
-| OpenAQ API v3    | Air quality data source                                 |
-| Requests         | HTTP communication                                      |
-| Shapely          | Spatial analysis                                        |
-| PyProj           | Coordinate transformations                              |
-| JSON             | Local data storage                                      |
-| unittest         | Automated testing                                       |
-| unittest.mock    | Simulated HTTP, Lambda and S3 dependencies and failures |
-| hashlib / base64 | SHA-256 payload integrity                               |
-| Git              | Version control                                         |
-| GitHub           | Source code repository                                  |
-| GitHub Actions   | Continuous integration                                  |
-| Linux `fcntl`    | Local execution locking                                 |
+| Technology        | Purpose                                                     |
+| ----------------- | ----------------------------------------------------------- |
+| Python            | Pipeline development                                        |
+| OpenAQ API v3     | Air quality data source                                     |
+| Requests          | HTTP communication                                          |
+| Shapely           | Spatial analysis                                            |
+| PyProj            | Coordinate transformations                                  |
+| JSON              | Local data storage                                          |
+| pytest / unittest | Automated testing                                           |
+| unittest.mock     | Simulated HTTP, Lambda and S3 dependencies and failures     |
+| hashlib / base64  | SHA-256 payload integrity                                   |
+| Git               | Version control                                             |
+| GitHub            | Source code repository                                      |
+| GitHub Actions    | Continuous integration                                      |
+| Linux `fcntl`     | Local execution locking                                     |
+| Supabase Storage  | Development cloud object storage (synthetic tests verified) |
+| boto3             | S3-compatible SDK                                           |
+| gzip              | Compressed payloads                                         |
+| Telegram Bot API  | Development notifications                                   |
 
 ### Planned Technologies
 
-- AWS Lambda deployment (local simulation implemented)
-- Amazon EventBridge Scheduler
-- Amazon S3
-- Amazon CloudWatch and AWS billing alarms
+- Scheduled ingestion and cumulative quota monitoring
+- AWS Lambda, EventBridge, S3 and billing alarms (deferred alternative)
 - Databricks
 - Apache Spark and PySpark
 - Delta Lake
@@ -118,27 +110,67 @@ flowchart TD
     D --> I[Real upload blocked]
 ```
 
-This is a separate local development component, not an active cloud
-pipeline. No boto3 dependency, AWS credentials or bucket is required.
+This diagram describes the legacy AWS mock component, not the Supabase compatibility harness. No AWS credentials or bucket are required for the mock demonstration.
 
 ## Planned Cloud Architecture
 
 ```mermaid
 flowchart TD
-    A[Amazon EventBridge Scheduler] --> B[AWS Lambda]
+    A[Daily scheduler - planned] --> B[Python ingestion - cloud wiring pending]
     C[OpenAQ API] --> B
-    B --> D[Amazon S3 Raw Storage]
+    B --> D[Supabase Storage]
     D --> E[Databricks PySpark]
-    E --> F[Bronze Delta Tables]
-    F --> G[Silver Delta Tables]
-    G --> H[Gold Delta Tables]
-    H --> I[Analytics Dashboard]
-    I --> J[Natural Language Queries]
+    E --> F[Bronze Delta tables]
+    F --> G[Silver Delta tables]
+    G --> H[Gold Delta tables]
+    H --> I[Analytics dashboard]
+    I --> J[Natural language queries]
+    B -. Planned monitoring .-> K[Telegram]
 ```
 
-Cloud services will be evaluated against available free-tier
-limits before deployment. Billing alarms are planned but are not hard
-spending caps. No cloud resources are deployed yet.
+Only synthetic cloud compatibility and its Telegram notifications are verified so far. The diagram is a target architecture, not a deployed pipeline. AWS is retained as a deferred alternative.
+
+## Supabase Storage Integration
+
+The `supabase_integration/` package provides configuration validation, object-key validation, compression and a guarded S3 storage adapter. The separate `scripts/integration/` harness tests synthetic objects under `metadata/compatibility_tests/`.
+
+| Setting                                          | Value                                  |
+| ------------------------------------------------ | -------------------------------------- |
+| Region                                           | `ap-northeast-1`                       |
+| Bucket                                           | `air-quality-raw`                      |
+| Public access                                    | Disabled in dashboard                  |
+| Bucket file limit                                | 10 MB                                  |
+| Allowed MIME types                               | `application/json`, `application/gzip` |
+| Production, normal cloud reads/writes, overwrite | Disabled in application configuration  |
+
+Credentials are supplied through environment variables or GitHub Secrets, never committed. The compatibility harness requires both an explicit command-line flag and `SUPABASE_COMPATIBILITY_TESTS_ENABLED=true`. Telegram delivery additionally requires `SUPABASE_COMPATIBILITY_TELEGRAM_ENABLED=true`. Default execution is local validation only:
+
+```bash
+python -m scripts.integration.verify_supabase_s3_compatibility
+```
+
+### Live compatibility milestone — December 26, 2026
+
+| Scenario          | Result |
+| ----------------- | ------ |
+| Metadata          | Passed |
+| SHA-256 checksum  | Passed |
+| Conditional write | Passed |
+| Compression       | Passed |
+| Combined          | Passed |
+
+| Application budget       | Reserved/attempted |   Limit |
+| ------------------------ | -----------------: | ------: |
+| Unique objects           |                  5 |       5 |
+| Upload attempts          |                  6 |      10 |
+| Read attempts            |                 10 |      20 |
+| Total operation attempts |                 16 |      30 |
+| Upload bytes             |                282 | 100,000 |
+| Download bytes           |             50,005 | 200,000 |
+
+Maximum synthetic object size is 10,000 bytes. Deletion is prohibited and automatic SDK retries are disabled. Both STARTED and SUCCESS Telegram messages were delivered. The JSON report was saved under `data/metadata/supabase_compatibility_reports/` (ignored by Git). The subsequent default invocation confirmed cloud authorization was disabled.
+
+These counters are application reservations, not provider billing measurements. The test does not establish universal checksum rejection, distributed immutability or a provider-enforced spending cap. No additional live run is required for this milestone. Dashboard inventory review and remote CI for this revision remain pending.
 
 ## Development-only Amazon S3 Integration
 
@@ -400,7 +432,9 @@ an entire city's air quality. PM2.5 concentrations are not AQI values.
 india-air-quality-pipeline/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml
+│       ├── ci.yml
+│       ├── supabase-verification.yml
+│       └── telegram-verification.yml
 ├── aws_integration/
 │   ├── __init__.py
 │   ├── lambda_config.py
@@ -411,6 +445,18 @@ india-air-quality-pipeline/
 │   ├── s3_config.py
 │   ├── s3_keys.py
 │   └── s3_storage.py
+├── supabase_integration/
+│   ├── __init__.py
+│   ├── compression.py
+│   ├── s3_config.py
+│   ├── s3_keys.py
+│   └── s3_storage.py
+├── scripts/integration/
+│   ├── compatibility_notifications.py
+│   ├── compatibility_reports.py
+│   ├── compatibility_runner.py
+│   ├── compatibility_scenarios.py
+│   └── verify_supabase_s3_compatibility.py
 ├── config/
 │   ├── aws.json
 │   ├── cities.json
@@ -449,7 +495,17 @@ india-air-quality-pipeline/
 │   ├── test_s3_config.py
 │   ├── test_s3_keys.py
 │   ├── test_s3_storage.py
-│   └── test_silver_batch_processing.py
+│   ├── test_silver_batch_processing.py
+│   ├── test_telegram_notifier.py
+│   ├── test_compatibility_entrypoint.py
+│   ├── test_compatibility_notifications.py
+│   ├── test_compatibility_runner.py
+│   ├── test_compatibility_scenarios.py
+│   ├── test_supabase_compression.py
+│   ├── test_supabase_s3_compatibility.py
+│   ├── test_supabase_s3_config.py
+│   ├── test_supabase_s3_keys.py
+│   └── test_supabase_s3_storage.py
 ├── data/                              # Local, ignored by Git
 │   ├── bronze/
 │   ├── silver/
@@ -474,6 +530,8 @@ india-air-quality-pipeline/
 ├── registry_loader.py
 ├── run_extraction.py
 ├── silver_batch_processing.py
+├── telegram_notifier.py
+├── requirements-dev.txt
 ├── requirements.txt
 ├── README.md
 └── .gitignore
@@ -700,102 +758,31 @@ The pipeline implements checks for:
 
 ## Automated Testing
 
-Run the complete unittest suite:
+Install development dependencies and run the complete suite from the project root:
 
 ```bash
-python -m unittest discover -s tests -t . -p "test_*.py" -v
+python -m pip install -r requirements-dev.txt
+python -m pytest tests/ -q --strict-config --strict-markers
 ```
 
-Current verified test results:
+| Latest local result (December 26, 2026) |        Value |
+| --------------------------------------- | -----------: |
+| Tests passed                            |        2,449 |
+| Subtests passed (reported separately)   |          383 |
+| Failures                                |            0 |
+| Runtime                                 | 2.99 seconds |
 
-| Metric          | Result |
-| --------------- | ------ |
-| Automated tests | 423    |
-| Passed          | 423    |
-| Failed          | 0      |
-| Success rate    | 100%   |
-
-Additional validation scripts cover duplicate classification
-and raw response preservation.
-
-### Test inventory
-
-| Test group                      |   Tests |
-| ------------------------------- | ------: |
-| Daily orchestration             |      20 |
-| Gold processing                 |      12 |
-| Live orchestration              |       8 |
-| Independent-process concurrency |       5 |
-| Execution locking               |      10 |
-| Recovery protection             |      30 |
-| Offline replay                  |       7 |
-| Metadata refresh                |       7 |
-| Silver processing               |       8 |
-| AWS configuration               |      24 |
-| S3 object keys                  |      30 |
-| S3 storage adapter              |      36 |
-| Lambda configuration            |      41 |
-| Lambda event validation         |      50 |
-| Lambda handler                  |      50 |
-| OpenAQ dependency injection     |       8 |
-| Lambda ingestion                |      26 |
-| Lambda registry                 |      23 |
-| Extraction manifest             |      28 |
-| **Total**                       | **423** |
-
-The original 107 tests passed in a fresh virtual environment without an
-OpenAQ API key or existing local datasets. The 197-test milestone passed
-remote CI. The complete 423-test suite passed locally on December 24, 2026
-in 0.413 seconds, with project-wide compilation and dependency checks also
-passing. Remote CI verification of the latest changes is pending.
-Standalone validation scripts are not included in the count.
-
-Run the AWS-specific tests independently:
-
-```bash
-python -m unittest tests.test_s3_config tests.test_s3_keys tests.test_s3_storage -v
-```
-
-The 90 AWS-specific tests cover configuration safety, deterministic key
-construction, payload integrity, conditional request parameters, simulated
-failures and blocked real uploads.
-
-Run the Lambda and extraction-specific tests independently:
-
-```bash
-python -m unittest tests.test_lambda_config tests.test_lambda_event \
-    tests.test_lambda_handler tests.test_lambda_ingestion \
-    tests.test_lambda_registry tests.test_openaq_injection \
-    tests.test_extraction_manifest -v
-```
-
-These 226 additional tests exercise configuration, events, planning,
-registry wrapper validation, injected HTTP and storage dependencies,
-execution guards, fail-fast behavior and manifest reconciliation.
-They do not establish live cloud behavior or measure code coverage.
+`pip check` and project-wide Python compilation also passed. The suite covers local processing, orchestration, AWS mocks, Supabase configuration, keys, compression, storage, compatibility scenarios, runner, entry point and Telegram notifications. Mock tests are distinct from the five successful live compatibility scenarios. Remote CI for this revision is pending.
 
 ## Continuous Integration
 
-Workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
+| Workflow                    | Trigger                    | Purpose                                                                         |
+| --------------------------- | -------------------------- | ------------------------------------------------------------------------------- |
+| `ci.yml`                    | Push, pull request, manual | Dependency checks, environment isolation, compilation and full pytest suite     |
+| `supabase-verification.yml` | Manual only                | Read-only connectivity and integrity check against an existing synthetic object |
+| `telegram-verification.yml` | Manual only                | Telegram unit tests and live notification verification                          |
 
-| Setting      | Configuration                                         |
-| ------------ | ----------------------------------------------------- |
-| Triggers     | Push, pull request, manual dispatch                   |
-| Runner       | Ubuntu 24.04 (standard GitHub-hosted runner)          |
-| Python       | 3.14.4                                                |
-| Dependencies | `requirements.txt` with pip caching                   |
-| Permissions  | Read-only repository contents                         |
-| Timeout      | 10 minutes                                            |
-| Concurrency  | Cancel superseded runs in the same workflow/ref group |
-
-CI checks environment isolation, installs dependencies, runs `pip check`,
-compiles Python source (including `aws_integration/`) and executes the
-complete unittest suite. No OpenAQ credentials or AWS resources are required.
-The runner is pinned to Ubuntu 24.04 because the initial Ubuntu 26.04 runner
-could not install Python 3.14.4. The 197-test S3 milestone passed workflow
-run #4 (attempt 2). The existing discovery command is expected to discover
-all 423 tests after the latest changes are pushed. Remote verification of
-that suite remains pending.
+Normal CI uses Ubuntu 24.04, Python 3.14.4, read-only repository permissions and development requirements. Live compatibility writes are not part of routine CI. Manual verification workflows use GitHub Secrets. Remote verification of the current revision is pending.
 
 [View workflow runs](https://github.com/adarshmishra048/india-air-quality-pipeline_10_city/actions)
 
@@ -837,7 +824,13 @@ that suite remains pending.
 - [x] In-memory extraction manifest construction
 - [x] Lambda development registry and mock ingestion engine
 - [x] Complete 423-test local regression suite
-- [ ] Remote CI verification of 423-test milestone
+- [x] Supabase configuration, compression and guarded storage adapter
+- [x] Five live synthetic Supabase compatibility scenarios
+- [x] Automatic compatibility Telegram notifications and local report
+- [x] Local regression: 2,449 tests and 383 subtests
+- [ ] Remote CI verification of current revision
+- [ ] Real OpenAQ-to-Supabase ingestion
+- [ ] Cumulative quota monitoring and automatic protection
 - [ ] AWS billing monitoring
 - [ ] Lambda–S3 adapter integration
 - [ ] Handler integration, structured logging and full mocked execution
@@ -864,10 +857,10 @@ that suite remains pending.
 - Offline replay can create additional output artifacts.
 - Freshness and coverage thresholds are development policies, not
   production approval.
-- Cloud infrastructure is not deployed; AWS account and billing safety checks remain unresolved.
-- S3 storage is mock-only and not connected to the live extractor.
+- Supabase synthetic storage is deployed; AWS account and billing safety checks remain unresolved.
+- AWS S3 remains mock-only; Supabase storage is not connected to the live extractor.
 - Bucket policies, public access blocking, real checksum verification and conditional writes have not been tested in AWS.
-- Remote CI verification of the 423-test milestone remains pending.
+- Remote CI verification of the current revision remains pending.
 - Lambda ingestion is simulation-only; the handler does not invoke it yet.
 - Sensor metadata refresh and registry packaging for Lambda remain pending.
 - Cooperative deadline checks do not bound every in-flight operation.
@@ -902,19 +895,9 @@ GitHub stores the source code, not a complete backup of local data.
 
 ## Cloud Deployment Readiness
 
-Deployment remains on hold until account access and billing monitoring
-are resolved. The intended approach is to verify free-plan eligibility,
-service limits, budget notifications and billing alarms before creating
-resources. Budgets and alarms are notifications, not guaranteed spending caps.
+Supabase Free Plan is the current development path. The preflight dashboard showed usage below quota and indicated that overages are not currently billed; restrictions may apply if quotas are exceeded. Usage reporting can lag. Cumulative quota protection and daily usage reports are not implemented.
 
-Before enabling cloud execution, verify the actual bucket configuration,
-public access blocking, least-privilege permissions, encryption, conditional
-writes, checksum handling, and compatibility with existing extraction
-manifests. Complete Lambda–S3 integration, handler wiring, distributed
-coordination, registry packaging, secret handling, structured logging and
-failure recovery before enabling scheduling. Verify runtime availability,
-actual execution duration and service costs. Databricks integration remains
-future work. No paid-plan upgrade is assumed.
+Before enabling real ingestion, verify least-privilege access, bounded resource usage, raw-byte preservation, manifest compatibility, recovery and idempotency. Complete a controlled real-data pilot before enabling scheduling. Databricks and dashboard integration remain future work. AWS deployment remains deferred. No paid-plan upgrade is assumed.
 
 ## Author
 

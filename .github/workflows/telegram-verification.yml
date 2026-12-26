@@ -46,6 +46,7 @@ jobs:
         run: |
           python -m pytest \
             tests/test_telegram_notifier.py \
+            tests/test_compatibility_notifications.py \
             -q \
             --strict-config \
             --strict-markers
@@ -103,9 +104,15 @@ jobs:
               "Credentials: Encrypted GitHub Secrets\n"
               "Environment: Development\n"
               f"Timestamp: {timestamp}\n\n"
-              "Cloudflare monitoring: Pending\n"
+              "☁️ CLOUD INTEGRATION\n"
+              "Storage provider: Supabase\n"
+              "Local live compatibility tests: 5/5 passed\n"
+              "Compatibility notifications: Verified\n\n"
+              "🛡️ SAFETY AND MONITORING\n"
+              "Production ingestion: Disabled\n"
+              "Scheduled ingestion: Disabled\n"
               "Daily usage reports: Pending\n"
-              "Automatic cost protection: Pending"
+              "Automatic quota protection: Pending"
           )
 
           buttons = [
