@@ -507,6 +507,119 @@ class TestExtractionManifest(unittest.TestCase):
 
                 self.assertFalse(target.exists())
 
+    # ==================================================
+    # PROTECTED REQUEST BUDGET PERSISTENCE
+    # ==================================================
+
+    def budget_record(
+        self,
+        *,
+        sensor_id=1001,
+        status="success",
+        count=2,
+        reserved=1,
+        reported=1,
+        pages=1,
+        budget=None,
+    ):
+        from openaq_request_budget import OpenAQRequestBudget, MEASUREMENT_STAGE
+
+        if budget is None:
+            budget = OpenAQRequestBudget(authorized=True)
+        before = budget.snapshot()
+        for _ in range(reserved):
+            budget.reserve(MEASUREMENT_STAGE)
+        after = budget.snapshot()
+        record = self.make_record(
+            sensor_id=sensor_id,
+            status=status,
+            count=count,
+            pages=pages,
+            requests=reserved,
+        )
+        record.update(
+            request_budget_protected=True,
+            request_budget_reconciled=reserved == reported,
+            client_reported_api_attempts=reported,
+            request_budget_usage={
+                "before": before,
+                "after": after,
+                "measurement_requests_consumed": reserved,
+                "total_requests_consumed": reserved,
+            },
+        )
+        return record
+
+    def test_budget_fields_preserved(self):
+        record = self.budget_record()
+        manifest = build_extraction_manifest([record], run_id=self.run_id)
+        self.assertEqual(manifest["extractions"], [record])
+        self.assertEqual(manifest["total_api_requests"], 1)
+
+    def test_nested_budget_snapshot_independent(self):
+        record = self.budget_record()
+        original = deepcopy(record)
+        manifest = build_extraction_manifest([record])
+        manifest["extractions"][0]["request_budget_usage"]["after"][
+            "total_reserved"
+        ] = 999
+        self.assertEqual(record, original)
+
+    def test_budget_manifest_actual_persistence(self):
+        record = self.budget_record(reserved=2, reported=2)
+        with TemporaryDirectory() as directory:
+            with patch("extraction_manifest.MANIFEST_DIR", Path(directory)):
+                path = save_extraction_manifest([record], run_id=self.run_id)
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["extractions"], [record])
+                self.assertEqual(saved["total_api_requests"], 2)
+                self.assertEqual(saved["run_id"], self.run_id)
+
+    def test_failed_budget_mismatch_uses_reservations(self):
+        record = self.budget_record(status="failed", reserved=2, reported=3)
+        manifest = build_extraction_manifest([record])
+        self.assertEqual(manifest["total_api_requests"], 2)
+        self.assertEqual(manifest["partial_measurements"], 2)
+        self.assertFalse(manifest["extractions"][0]["request_budget_reconciled"])
+        self.assertEqual(manifest["extractions"][0]["client_reported_api_attempts"], 3)
+
+    def test_interrupted_budget_and_unprocessed_records(self):
+        from openaq_request_budget import OpenAQRequestBudget, METADATA_STAGE
+
+        budget = OpenAQRequestBudget(authorized=True)
+        budget.reserve(METADATA_STAGE)
+        records = [
+            self.budget_record(budget=budget),
+            self.budget_record(
+                budget=budget,
+                sensor_id=1002,
+                status="interrupted",
+                count=0,
+                pages=0,
+                reserved=2,
+                reported=1,
+            ),
+            self.make_record(
+                sensor_id=1003, status="not_processed", count=0, pages=0, requests=0
+            ),
+        ]
+        with TemporaryDirectory() as directory:
+            with patch("extraction_manifest.MANIFEST_DIR", Path(directory)):
+                path = save_extraction_manifest(records, run_id=self.run_id)
+                saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["extractions"], records)
+        self.assertEqual(saved["total_api_requests"], 3)
+        self.assertEqual(saved["interrupted_sensors"], 1)
+        self.assertEqual(saved["unprocessed_sensors"], 1)
+        self.assertEqual(budget.snapshot()["total_reserved"], 4)
+
+    def test_legacy_missing_request_count_remains_unknown(self):
+        record = deepcopy(self.records[0])
+        del record["api_requests_made"]
+        manifest = build_extraction_manifest([record])
+        self.assertIsNone(manifest["total_api_requests"])
+        self.assertEqual(manifest["extractions"], [record])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,14 @@ from openaq_measurements import (
     MeasurementExtractionError,
 )
 
+from openaq_request_budget import (
+    OpenAQRequestBudget,
+    RequestAuthorizationError,
+    RequestBudgetExceeded,
+    MEASUREMENT_STAGE,
+)
+from openaq_budgeted_session import create_budgeted_session
+
 from extraction_manifest import (
     save_extraction_manifest,
 )
@@ -403,7 +411,28 @@ def execute_extraction(
     registries,
     datetime_from,
     datetime_to,
+    *,
+    request_budget=None,
 ):
+    """Extract measurements using an optional shared per-run budget."""
+    fetch_options = {}
+    if request_budget is not None:
+        if not isinstance(request_budget, OpenAQRequestBudget):
+            raise TypeError("request_budget must be an OpenAQRequestBudget.")
+        state = request_budget.snapshot()
+        if not state["authorized"]:
+            raise RequestAuthorizationError("Measurement budget is not authorized.")
+        if state["measurement_remaining"] < len(plan):
+            raise RequestBudgetExceeded(
+                "Insufficient measurement budget for planned sensors."
+            )
+
+        def session_factory():
+            return create_budgeted_session(
+                budget=request_budget, stage=MEASUREMENT_STAGE
+            )
+
+        fetch_options["session_factory"] = session_factory
 
     manifest_records = []
 
@@ -431,6 +460,8 @@ def execute_extraction(
         print(f"City: {item['city_name']}")
         print(f"Location: {item['location_name']}")
 
+        before = request_budget.snapshot() if request_budget is not None else None
+
         try:
 
             result = fetch_sensor_measurements(
@@ -438,6 +469,7 @@ def execute_extraction(
                 datetime_from=datetime_from,
                 datetime_to=datetime_to,
                 limit=LIMIT,
+                **fetch_options,
             )
 
             apply_extraction_metadata(
@@ -508,6 +540,37 @@ def execute_extraction(
             print(f"FAILED: {error}")
 
         finally:
+
+            if before is not None:
+                after = request_budget.snapshot()
+                consumed = (
+                    after["measurement_reserved"] - before["measurement_reserved"]
+                )
+                total_consumed = after["total_reserved"] - before["total_reserved"]
+                reported = record["api_requests_made"]
+                reconciled = reported == consumed and total_consumed == consumed
+                record.update(
+                    request_budget_protected=True,
+                    request_budget_reconciled=reconciled,
+                    client_reported_api_attempts=reported,
+                    request_budget_usage={
+                        "before": before,
+                        "after": after,
+                        "measurement_requests_consumed": consumed,
+                        "total_requests_consumed": total_consumed,
+                    },
+                )
+                # Reservations are authoritative for protected transport attempts.
+                record["api_requests_made"] = consumed
+                if not reconciled:
+                    message = "Measurement request accounting does not match budget reservations."
+                    record["error"] = (
+                        f"{record['error']} | {message}" if record["error"] else message
+                    )
+                    if record["status"] != "interrupted":
+                        record["status"] = "failed"
+                    stop_reason = stop_reason or message
+                    print(f"FAILED: {message}")
 
             record["completed_at"] = utc_now()
 
@@ -605,28 +668,20 @@ def print_extraction_summary(
     partial_measurements = sum(
         record["measurement_count"]
         for record in records
-        if record["status"] in {
-        "failed",
-        "interrupted",
+        if record["status"]
+        in {
+            "failed",
+            "interrupted",
         }
     )
 
-    total_api_requests = sum(
-        record["api_requests_made"]
-        for record in records
-    )
+    total_api_requests = sum(record["api_requests_made"] for record in records)
 
     print(f"Total measurements: {total_measurements}")
 
-    print(
-        f"Successful extraction measurements: "
-        f"{successful_measurements}"
-    )
+    print(f"Successful extraction measurements: " f"{successful_measurements}")
 
-    print(
-        f"Partial extraction measurements: "
-        f"{partial_measurements}"
-    )
+    print(f"Partial extraction measurements: " f"{partial_measurements}")
 
     print(f"Recorded pages retrieved: {total_pages}")
 
@@ -655,6 +710,8 @@ def run_extraction(
     parameter=DEFAULT_PARAMETER,
     extraction_date=DEFAULT_DATE,
     dry_run=True,
+    *,
+    request_budget=None,
 ):
 
     if parameter not in SUPPORTED_PARAMETERS:
@@ -704,11 +761,15 @@ def run_extraction(
 
         return 0
 
+    execution_options = (
+        {"request_budget": request_budget} if request_budget is not None else {}
+    )
     records, manifest_path, stop_reason = execute_extraction(
         plan,
         registries,
         datetime_from,
         datetime_to,
+        **execution_options,
     )
 
     print_extraction_summary(

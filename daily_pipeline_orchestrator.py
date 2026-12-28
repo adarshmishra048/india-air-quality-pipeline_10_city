@@ -8,6 +8,8 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from openaq_request_budget import OpenAQRequestBudget, RequestAuthorizationError
+
 from registry_loader import load_registries
 from refresh_pilot_sensor_metadata import refresh_registry
 from live_pipeline_orchestrator import run_live_pipeline
@@ -617,6 +619,7 @@ def _run_daily_pipeline(
     min_coverage=DEFAULT_MIN_COVERAGE,
     *,
     execute=False,
+    authorize_openaq=False,
     live_run_dir=LIVE_RUN_DIR,
     daily_run_dir=DAILY_RUN_DIR,
     extraction_dir=EXTRACTION_DIR,
@@ -749,6 +752,12 @@ def _run_daily_pipeline(
     # Initialize daily execution manifest
     # --------------------------------------------------------
 
+    if authorize_openaq is not True:
+        raise RequestAuthorizationError("Explicit OpenAQ authorization is required.")
+
+    request_budget = OpenAQRequestBudget(authorized=True)
+    budget_before = request_budget.snapshot()
+
     run_id = create_run_id()
 
     manifest_path = Path(daily_run_dir) / f"{run_id}.json"
@@ -771,6 +780,9 @@ def _run_daily_pipeline(
         "metadata_refresh_api_requests": None,
         "extraction_api_requests": None,
         "api_requests_made": None,
+        "request_budget_protected": True,
+        "request_budget_reconciled": False,
+        "request_budget_usage": {"before": budget_before, "after": budget_before},
         "live_run_manifest": None,
         "live_run_id": None,
         "silver_file": None,
@@ -841,6 +853,7 @@ def _run_daily_pipeline(
         refreshed_registry = refresh_registry(
             registry_dir,
             execute=True,
+            request_budget=request_budget,
         )
 
         require(
@@ -868,6 +881,18 @@ def _run_daily_pipeline(
             "api_requests_made"
         ]
 
+        after_metadata = request_budget.snapshot()
+        metadata_count = manifest["metadata_refresh_api_requests"]
+        require(
+            refresh_metadata.get("request_budget_protected") is True
+            and refresh_metadata.get("request_budget_reconciled") is True
+            and type(metadata_count) is int
+            and 10 <= metadata_count <= 20
+            and after_metadata["metadata_reserved"] == metadata_count
+            and after_metadata["measurement_reserved"] == 0
+            and after_metadata["total_reserved"] == metadata_count,
+            "Metadata budget reconciliation failed.",
+        )
         complete_stage("metadata_refresh")
 
         # ====================================================
@@ -885,6 +910,7 @@ def _run_daily_pipeline(
             min_coverage=min_coverage,
             execute=True,
             run_dir=live_run_dir,
+            request_budget=request_budget,
         )
 
         require(live_path is not None, "Live pipeline returned no manifest.")
@@ -904,6 +930,18 @@ def _run_daily_pipeline(
             + manifest["extraction_api_requests"]
         )
 
+        after_live = request_budget.snapshot()
+        measurement_count = manifest["extraction_api_requests"]
+        require(
+            live.get("request_budget_protected") is True
+            and live.get("request_budget_reconciled") is True
+            and type(measurement_count) is int
+            and 10 <= measurement_count <= 30
+            and after_live["metadata_reserved"] == metadata_count
+            and after_live["measurement_reserved"] == measurement_count
+            and after_live["total_reserved"] == metadata_count + measurement_count,
+            "Live pipeline budget reconciliation failed.",
+        )
         complete_stage("live_pipeline")
 
         # ====================================================
@@ -928,8 +966,12 @@ def _run_daily_pipeline(
 
         manifest["summary"] = validated["summary"]
 
+        require(
+            request_budget.snapshot() == after_live,
+            "Budget changed during offline artifact validation.",
+        )
         complete_stage("artifact_validation")
-
+        manifest["request_budget_reconciled"] = True
         manifest["status"] = "success"
 
     # --------------------------------------------------------
@@ -961,6 +1003,18 @@ def _run_daily_pipeline(
     # --------------------------------------------------------
 
     finally:
+        request_budget.revoke()
+        budget_after = request_budget.snapshot()
+        manifest["metadata_refresh_api_requests"] = budget_after["metadata_reserved"]
+        manifest["extraction_api_requests"] = budget_after["measurement_reserved"]
+        manifest["api_requests_made"] = budget_after["total_reserved"]
+        manifest["request_budget_usage"] = {
+            "before": budget_before,
+            "after": budget_after,
+            "metadata_requests_consumed": budget_after["metadata_reserved"],
+            "measurement_requests_consumed": budget_after["measurement_reserved"],
+            "total_requests_consumed": budget_after["total_reserved"],
+        }
         manifest["completed_at"] = utc_now()
 
         write_daily_manifest(manifest_path, manifest)
@@ -1007,6 +1061,7 @@ def run_daily_pipeline(
     min_coverage=DEFAULT_MIN_COVERAGE,
     *,
     execute=False,
+    authorize_openaq=False,
     live_run_dir=LIVE_RUN_DIR,
     daily_run_dir=DAILY_RUN_DIR,
     extraction_dir=EXTRACTION_DIR,
@@ -1049,6 +1104,9 @@ def run_daily_pipeline(
     print("=" * 70)
 
     print(f"Lock path: {Path(lock_path).resolve()}")
+    if authorize_openaq is not True:
+        raise RequestAuthorizationError("Explicit OpenAQ authorization is required.")
+
     print("Acquiring exclusive pipeline lock...")
 
     with acquire_pipeline_lock(
@@ -1067,6 +1125,7 @@ def run_daily_pipeline(
                 extraction_date=extraction_date,
                 min_coverage=min_coverage,
                 execute=True,
+                authorize_openaq=authorize_openaq,
                 live_run_dir=live_run_dir,
                 daily_run_dir=daily_run_dir,
                 extraction_dir=extraction_dir,
@@ -1124,6 +1183,12 @@ def main():
         help="Execute the daily development pipeline.",
     )
 
+    parser.add_argument(
+        "--authorize-openaq",
+        action="store_true",
+        help="Explicitly authorize the bounded OpenAQ request budget.",
+    )
+
     args = parser.parse_args()
 
     try:
@@ -1132,6 +1197,7 @@ def main():
             extraction_date=args.date,
             min_coverage=args.min_coverage,
             execute=args.execute,
+            authorize_openaq=args.authorize_openaq,
         )
 
         return 0

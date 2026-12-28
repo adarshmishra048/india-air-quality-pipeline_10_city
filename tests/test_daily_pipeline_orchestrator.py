@@ -8,12 +8,25 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import requests
+from openaq_request_budget import (
+    METADATA_STAGE,
+    MEASUREMENT_STAGE,
+    RequestAuthorizationError,
+    RequestBudgetExceeded,
+)
+
 import daily_pipeline_orchestrator as daily
 
 
 class DailyPipelineTests(unittest.TestCase):
 
     def setUp(self):
+        network = patch.object(
+            requests.Session, "send", side_effect=AssertionError("HTTP forbidden")
+        )
+        network.start()
+        self.addCleanup(network.stop)
         self.temp_dir = TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
 
@@ -51,6 +64,8 @@ class DailyPipelineTests(unittest.TestCase):
             "status": "success",
             "date_utc": self.extraction_date,
             "api_requests_made": 10,
+            "request_budget_protected": True,
+            "request_budget_reconciled": True,
             "extraction_manifest": str(self.extraction_manifest_path),
             "silver_file": str(self.root / "silver.json"),
             "gold_file": str(self.root / "gold.json"),
@@ -67,6 +82,8 @@ class DailyPipelineTests(unittest.TestCase):
             "manifest": {
                 "metadata_refresh_run_id": "refresh_fixture",
                 "api_requests_made": 10,
+                "request_budget_protected": True,
+                "request_budget_reconciled": True,
             }
         }
 
@@ -106,7 +123,7 @@ class DailyPipelineTests(unittest.TestCase):
 
         self.mock_refresh = self.start_patch(
             "refresh_registry",
-            return_value=self.refreshed_registry,
+            side_effect=self.reserve_metadata,
         )
 
         self.mock_load = self.start_patch(
@@ -116,7 +133,7 @@ class DailyPipelineTests(unittest.TestCase):
 
         self.mock_live = self.start_patch(
             "run_live_pipeline",
-            return_value=self.live_manifest_path,
+            side_effect=self.reserve_measurements,
         )
 
         self.mock_validate = self.start_patch(
@@ -137,12 +154,25 @@ class DailyPipelineTests(unittest.TestCase):
 
         return mocked
 
-    def run_pipeline(self, execute=False):
+    def reserve_metadata(self, *args, request_budget, **kwargs):
+        self.budget = request_budget
+        for _ in range(10):
+            request_budget.reserve(METADATA_STAGE)
+        return self.refreshed_registry
+
+    def reserve_measurements(self, *args, request_budget, **kwargs):
+        self.assertIs(request_budget, self.budget)
+        for _ in range(10):
+            request_budget.reserve(MEASUREMENT_STAGE)
+        return self.live_manifest_path
+
+    def run_pipeline(self, execute=False, authorize=None):
         return daily.run_daily_pipeline(
             registry_dir=self.registry_dir,
             extraction_date=self.extraction_date,
             min_coverage=75,
             execute=execute,
+            authorize_openaq=execute if authorize is None else authorize,
             live_run_dir=self.live_run_dir,
             daily_run_dir=self.daily_run_dir,
             extraction_dir=self.extraction_dir,
@@ -348,6 +378,7 @@ class DailyPipelineTests(unittest.TestCase):
         self.mock_refresh.assert_called_once_with(
             self.registry_dir,
             execute=True,
+            request_budget=self.budget,
         )
 
         self.mock_live.assert_called_once_with(
@@ -356,6 +387,7 @@ class DailyPipelineTests(unittest.TestCase):
             min_coverage=75.0,
             execute=True,
             run_dir=self.live_run_dir,
+            request_budget=self.budget,
         )
 
         self.mock_validate.assert_called_once_with(
@@ -410,10 +442,10 @@ class DailyPipelineTests(unittest.TestCase):
             "pending",
         )
 
-        self.assertIsNone(manifest["api_requests_made"])
+        self.assertEqual(manifest["api_requests_made"], 0)
 
     def test_refresh_returns_no_registry(self):
-        self.mock_refresh.return_value = None
+        self.mock_refresh.side_effect = lambda *args, **kwargs: None
 
         with self.assertRaises(daily.DailyPipelineError):
             self.run_pipeline(execute=True)
@@ -483,7 +515,7 @@ class DailyPipelineTests(unittest.TestCase):
             10,
         )
 
-        self.assertIsNone(manifest["api_requests_made"])
+        self.assertEqual(manifest["api_requests_made"], 10)
 
     def test_artifact_validation_failure(self):
         self.create_live_fixture()
@@ -538,6 +570,73 @@ class DailyPipelineTests(unittest.TestCase):
         self.assertIsNotNone(manifest["completed_at"])
 
         self.mock_live.assert_not_called()
+
+    def test_explicit_authorization_required(self):
+        for value in (False, 1, "true"):
+            with self.subTest(value=value):
+                with self.assertRaises(RequestAuthorizationError):
+                    self.run_pipeline(execute=True, authorize=value)
+        self.mock_refresh.assert_not_called()
+        self.assertFalse(self.daily_run_dir.exists())
+
+    def test_success_revokes_shared_budget(self):
+        self.create_live_fixture()
+        result = self.run_pipeline(execute=True)
+        self.assertTrue(result["request_budget_reconciled"])
+        self.assertFalse(self.budget.snapshot()["authorized"])
+        self.assertEqual(
+            result["request_budget_usage"]["after"], self.budget.snapshot()
+        )
+        with self.assertRaises(RequestAuthorizationError):
+            self.budget.reserve(MEASUREMENT_STAGE)
+
+    def test_metadata_mismatch_blocks_live(self):
+        self.refresh_manifest["manifest"]["api_requests_made"] = 11
+        with self.assertRaises(daily.DailyPipelineError):
+            self.run_pipeline(execute=True)
+        self.mock_live.assert_not_called()
+        report = self.read_daily_manifest()
+        self.assertEqual(report["api_requests_made"], 10)
+        self.assertFalse(report["request_budget_reconciled"])
+        self.assertFalse(self.budget.snapshot()["authorized"])
+
+    def test_measurement_mismatch_blocks_validation(self):
+        self.live_manifest["api_requests_made"] = 11
+        self.create_live_fixture()
+        with self.assertRaises(daily.DailyPipelineError):
+            self.run_pipeline(execute=True)
+        self.mock_validate.assert_not_called()
+        report = self.read_daily_manifest()
+        self.assertEqual(report["api_requests_made"], 20)
+        self.assertFalse(report["request_budget_reconciled"])
+        self.assertFalse(self.budget.snapshot()["authorized"])
+
+    def test_metadata_exhaustion_preserves_reservations(self):
+        def exhaust(*args, request_budget, **kwargs):
+            self.budget = request_budget
+            for _ in range(21):
+                request_budget.reserve(METADATA_STAGE)
+
+        self.mock_refresh.side_effect = exhaust
+        with self.assertRaises(RequestBudgetExceeded):
+            self.run_pipeline(execute=True)
+        self.mock_live.assert_not_called()
+        self.assertEqual(self.read_daily_manifest()["api_requests_made"], 20)
+        self.assertFalse(self.budget.snapshot()["authorized"])
+
+    def test_interruption_after_reservation(self):
+        def interrupt(*args, request_budget, **kwargs):
+            self.budget = request_budget
+            request_budget.reserve(METADATA_STAGE)
+            raise KeyboardInterrupt()
+
+        self.mock_refresh.side_effect = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_pipeline(execute=True)
+        report = self.read_daily_manifest()
+        self.assertEqual(report["status"], "interrupted")
+        self.assertEqual(report["api_requests_made"], 1)
+        self.assertFalse(self.budget.snapshot()["authorized"])
 
     # ========================================================
     # FILE INTEGRITY AND MANIFEST STORAGE

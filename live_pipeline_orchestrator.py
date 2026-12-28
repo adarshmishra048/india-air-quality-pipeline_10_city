@@ -20,6 +20,12 @@ from pipeline_replay_orchestrator import (
     write_run,
 )
 
+from openaq_request_budget import (
+    OpenAQRequestBudget,
+    RequestAuthorizationError,
+    RequestBudgetExceeded,
+)
+
 LIVE_RUN_DIR = Path("data/metadata/live_pipeline_runs")
 PILOT_CITIES = {
     "delhi",
@@ -162,6 +168,7 @@ def run_live_pipeline(
     run_dir=LIVE_RUN_DIR,
     silver_dir=SILVER_DIR,
     gold_dir=GOLD_DIR,
+    request_budget=None,
 ):
     require(
         type(min_coverage) in (int, float)
@@ -185,6 +192,18 @@ def run_live_pipeline(
         print("Production approved: False")
         print("DRY RUN COMPLETED SUCCESSFULLY")
         return None
+
+    budget_before = None
+    if request_budget is not None:
+        if not isinstance(request_budget, OpenAQRequestBudget):
+            raise TypeError("request_budget must be an OpenAQRequestBudget.")
+        budget_before = request_budget.snapshot()
+        if not budget_before["authorized"]:
+            raise RequestAuthorizationError("Measurement budget is not authorized.")
+        if budget_before["measurement_remaining"] < len(PILOT_CITIES):
+            raise RequestBudgetExceeded(
+                "Insufficient measurement budget for the pilot."
+            )
 
     run_id = (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + uuid4().hex[:12]
@@ -224,6 +243,28 @@ def run_live_pipeline(
         "stages": stages,
         "error": None,
     }
+    if budget_before is not None:
+        report.update(
+            request_budget_protected=True,
+            request_budget_reconciled=None,
+            request_budget_usage=None,
+        )
+
+    def update_budget_usage():
+        after = request_budget.snapshot()
+        measurement = (
+            after["measurement_reserved"] - budget_before["measurement_reserved"]
+        )
+        total = after["total_reserved"] - budget_before["total_reserved"]
+        report["request_budget_usage"] = {
+            "before": budget_before,
+            "after": after,
+            "measurement_requests_consumed": measurement,
+            "total_requests_consumed": total,
+        }
+        report["api_requests_made"] = measurement
+        return measurement, total
+
     with path.open("x", encoding="utf-8") as file:
         json.dump(report, file, indent=2, ensure_ascii=False)
     started = monotonic()
@@ -255,8 +296,11 @@ def run_live_pipeline(
         report["api_requests_made"] = None
         report["api_request_count_status"] = "unknown_until_extraction_returns"
         write_run(path, report)
+        budget_kwargs = (
+            {"request_budget": request_budget} if budget_before is not None else {}
+        )
         records, manifest_path, stop_reason = extractor.execute_extraction(
-            plan, registries, start, end
+            plan, registries, start, end, **budget_kwargs
         )
         manifest_path = Path(manifest_path)
         report["extraction_manifest"] = str(manifest_path)
@@ -285,6 +329,15 @@ def run_live_pipeline(
         validate_completed_extraction(
             manifest, records, plan, start, end, stop_reason, registry_dir
         )
+        if budget_before is not None:
+            measurement, total = update_budget_usage()
+            reconciled = measurement == total == manifest["total_api_requests"] and all(
+                row.get("request_budget_protected") is True
+                and row.get("request_budget_reconciled") is True
+                for row in records
+            )
+            report["request_budget_reconciled"] = reconciled
+            require(reconciled, "Extraction request budget reconciliation failed.")
         report["api_request_count_status"] = "complete_recorded_count"
         finish("extraction")
 
@@ -329,6 +382,11 @@ def run_live_pipeline(
             gold_file=child["gold_file"],
             summary=child["summary"],
         )
+        if budget_before is not None:
+            measurement, total = update_budget_usage()
+            reconciled = measurement == total == manifest["total_api_requests"]
+            report["request_budget_reconciled"] = reconciled
+            require(reconciled, "Request budget changed during offline processing.")
         finish("processing")
         report["status"] = "success"
 
@@ -348,6 +406,15 @@ def run_live_pipeline(
         raise
 
     finally:
+        if budget_before is not None:
+            update_budget_usage()
+            if (
+                report["status"] != "success"
+                and report["request_budget_reconciled"] is not True
+            ):
+                report["api_request_count_status"] = (
+                    "budget_reservations_not_fully_reconciled"
+                )
         report["completed_at"] = utc_now()
         report["elapsed_seconds"] = round(monotonic() - started, 3)
         write_run(path, report)

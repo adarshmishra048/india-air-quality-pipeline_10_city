@@ -6,11 +6,11 @@ A data engineering project for collecting, validating and analysing air quality 
 
 I started this project to learn how a data pipeline works beyond individual Python scripts and SQL queries. The idea is to follow the entire journey of a measurement: from the source API to raw storage, data quality checks, daily summaries and eventually an analytics dashboard.
 
-The project currently focuses on PM2.5. The local pipeline is working, and the first controlled ingestion of real historical data into Supabase Storage has been completed. Databricks, PySpark and Delta Lake are the next major pieces of the project.
+The project currently focuses on PM2.5. The local pipeline is working, and the first controlled ingestion of real historical data into Supabase Storage has been completed. A historical sensor-day has also been processed in Databricks using PySpark and Delta Lake and presented in a pilot analytics dashboard. The next major step is safe, repeatable multi-city ingestion.
 
 ## Current status
 
-**Last updated: December 27, 2026**
+**Last updated: December 28, 2026**
 
 | Component                                        | Status                                        |
 | ------------------------------------------------ | --------------------------------------------- |
@@ -21,11 +21,12 @@ The project currently focuses on PM2.5. The local pipeline is working, and the f
 | Supabase S3 compatibility testing                | 5/5 live scenarios passed                     |
 | Historical OpenAQ cloud ingestion                | One-time pilot completed and verified         |
 | Telegram notifications                           | Verified for compatibility testing            |
-| Automated tests                                  | 2,853 passed, plus 383 subtests               |
+| OpenAQ per-run request budget                    | Implemented; offline tests passed             |
+| Automated tests                                  | 3,036 passed, plus 386 subtests (full run)    |
 | AWS S3 and Lambda                                | Local simulations only                        |
 | Automated cloud ingestion                        | Not enabled                                   |
-| Databricks, PySpark and Delta Lake               | Planned                                       |
-| Analytics dashboard                              | Planned                                       |
+| Databricks, PySpark and Delta Lake               | Historical single-sensor pilot verified       |
+| Analytics dashboard                              | Historical pilot published                    |
 
 This is a development and learning project, not a production air quality monitoring service. Ten cities are in scope, but the successful historical cloud pilot covers only one Delhi sensor and one UTC day.
 
@@ -50,7 +51,10 @@ flowchart TD
     A[OpenAQ API] --> C[Registry-driven extraction]
     B[City, location and sensor registries] --> C
     O[Daily orchestrator] --> L[Lock and recovery checks]
-    L --> C
+    L --> Q[Shared OpenAQ request budget]
+    Q --> R[Metadata refresh]
+    R --> C
+    Q --> C
     C --> D[Bronze - raw JSON]
     C --> M[Extraction manifest]
     D --> E[Silver - validation and deduplication]
@@ -75,7 +79,7 @@ flowchart LR
     B -. Monitoring .-> T[Telegram]
 ```
 
-Scheduling, Spark processing, Delta tables and the dashboard in this second diagram are planned, not deployed. AWS remains an alternative once the account and billing setup is resolved.
+Spark processing, Delta tables and the dashboard have been exercised for the historical pilot only. The automated connections and scheduling in this second diagram remain planned. AWS remains an alternative once the account and billing setup is resolved.
 
 ## Technology stack
 
@@ -90,7 +94,7 @@ Scheduling, Spark processing, Delta tables and the dashboard in this second diag
 | Linux fcntl                             | Local pipeline locking                              |
 | Git and GitHub Actions                  | Version control and continuous integration          |
 | Telegram Bot API                        | Compatibility test notifications                    |
-| Databricks, PySpark, Delta Lake and SQL | Planned distributed processing and analytics        |
+| Databricks, PySpark, Delta Lake and SQL | Historical pilot processing and analytics           |
 
 ## Medallion architecture
 
@@ -200,6 +204,8 @@ The main files and packages are organised as follows (individual maintenance scr
 │   ├── discovery/
 │   ├── metadata/
 │   └── reference/
+├── openaq_request_budget.py
+├── openaq_budgeted_session.py
 ├── openaq_measurements.py
 ├── raw_storage.py
 ├── registry_loader.py
@@ -285,19 +291,13 @@ python daily_pipeline_orchestrator.py \
     --dry-run
 ```
 
-### 2. Execute the local daily pipeline
+### 2. Daily execution authorization
 
-After reviewing the plan, use the explicit execution flag:
+The daily entry point now requires both `--execute` and `--authorize-openaq` for authorized live extraction (or `execute=True` and `authorize_openaq=True` through the Python interface). Execution intent alone does not authorize network requests.
 
-```bash
-python daily_pipeline_orchestrator.py \
-    --registry-dir "$REGISTRY_DIR" \
-    --date "$EXTRACTION_DATE" \
-    --min-coverage 75 \
-    --execute
-```
+**Current development restriction:** The request-budget milestone is approved for implementation and offline testing only. Do not enable either live flag or run lower-level live extraction to reproduce test results. Continue using the dry-run command above until a separate live run is explicitly approved.
 
-This makes real OpenAQ API requests and writes local artifacts. Omitting the date selects the previous completed UTC day. The orchestrator refreshes sensor metadata, extracts measurements, runs local processing and validates the resulting artifacts. It skips a previously validated successful run and blocks unresolved run history.
+When separately authorized, the daily orchestrator refreshes sensor metadata, extracts measurements, runs local processing and validates the resulting artifacts. It skips a previously validated successful run and blocks unresolved run history. Omitting the date selects the previous completed UTC day.
 
 For lower-level debugging and replay:
 
@@ -340,6 +340,28 @@ Local daily orchestration uses a non-blocking exclusive Linux file lock to preve
 
 Failed, interrupted or unresolved run history blocks automatic re-extraction. Recovery currently requires inspection of the original artifacts. Local locking is not a distributed coordination mechanism, and direct lower-level calls can bypass the daily orchestrator's safeguards.
 
+### Shared OpenAQ request budget — December 28, 2026
+
+The protected daily entry point creates one in-memory `OpenAQRequestBudget` shared by metadata refresh and measurement extraction. The default ceilings are:
+
+| Stage                  | Maximum request reservations per run |
+| ---------------------- | -----------------------------------: |
+| Metadata refresh       |                                   20 |
+| Measurement extraction |                                   30 |
+| Combined               |                                   50 |
+
+The budget reserves an attempt before HTTP transport. Failed attempts are not refunded. The protected session restricts requests to HTTPS GET calls to the stage-specific OpenAQ API endpoints, requires TLS verification, rejects proxies and redirects, and disables automatic transport retries. Explicit retries consume additional reservations. Exhaustion or missing authorization blocks further reservations.
+
+The daily orchestrator passes the same budget instance to both stages, reconciles reported counts against reservation snapshots, and revokes authorization at finalization. Failure and interruption reports preserve reservation counts when finalization completes. Measurement records preserve `request_budget_protected`, `request_budget_reconciled`, `client_reported_api_attempts` and `request_budget_usage`; `api_requests_made` represents reservations on the protected path, not necessarily successful HTTP responses. The extraction manifest sums these record counts. Offline processing does not require additional OpenAQ requests.
+
+The limits apply only to the protected path and one budget instance. They are not persistent across processes or restarts, provider-enforced quotas, spending caps or permission to make live requests. Lower-level legacy paths may bypass this protection. Abrupt process termination or storage failure can prevent final accounting from being persisted. The manifest writer preserves budget fields but does not independently validate all budget invariants or guarantee crash-atomic writes.
+
+### Historical Databricks and analytics pilot — December 28, 2026
+
+The existing Delhi sensor 12234778 data for December 15, 2026 UTC was processed through Delta Bronze, Silver and Gold in Databricks Free Edition. The pilot has 88 Bronze records, 88 Silver records and one Gold sensor-day summary. The Gold summary reports mean PM2.5 of 155.59 µg/m³, minimum 64, maximum 274 and coverage of 91.67%. The historical validation reported 247 passing checks. The dashboard **India Air Quality Analytics** and the Genie space **Daily Air Quality Insights** were exercised against this historical data only.
+
+The original one-time download reservation is consumed; do not reset it or rerun the original ingestion notebook using Run all. Automated transfer of new multi-city batches, generalized processing, scheduling and cumulative quota enforcement remain pending. The historical notebook checks are separate from the local pytest suite.
+
 ## Testing and CI
 
 Run the automated suite from the project root:
@@ -349,14 +371,16 @@ python -m pytest tests/ -q --strict-config --strict-markers
 python -m pip check
 ```
 
-The latest reported full local run (December 27, 2026) completed with:
+The latest reported full local run (December 28, 2026), before six additional manifest tests were added, completed with:
 
 | Result                                |        Count |
 | ------------------------------------- | -----------: |
-| Tests passed                          |        2,853 |
-| Subtests passed (reported separately) |          383 |
+| Tests passed                          |        3,036 |
+| Subtests passed (reported separately) |          386 |
 | Failures                              |            0 |
-| Runtime                               | 3.81 seconds |
+| Runtime                               | 3.90 seconds |
+
+The extraction manifest suite passed all 34 tests and 24 subtests, including six new budget compatibility tests. Across the seven affected suites, 231 tests passed independently. The final full regression verified 3,036 tests and 386 subtests with zero failures in 3.90 seconds. The actual ten-city CLI dry run for December 27 UTC reported zero API requests and zero data files created. Complete execution-path integration and live budget behaviour remain unverified.
 
 The suite covers extraction, registries, data quality, replay, concurrency, recovery, storage guards, compression, compatibility scenarios, Telegram, controlled ingestion and persistent reservation handling. Unit tests and mocked operations are distinct from the live cloud milestones described above.
 
@@ -400,11 +424,15 @@ These demonstrations do not deploy cloud resources or require AWS credentials. L
 - [x] Complete the one-time historical OpenAQ cloud ingestion pilot.
 - [ ] Establish a safe, repeatable cloud ingestion and manifest workflow.
 - [ ] Add persistent cumulative usage monitoring and distributed execution protection.
-- [ ] Connect verified cloud data to Databricks.
-- [ ] Build PySpark transformations and Delta Lake tables.
+- [x] Connect verified historical pilot data to Databricks.
+- [x] Implement and offline-test per-run OpenAQ request budgeting.
+- [ ] Generalize cloud-to-Databricks transfer for new batches.
+- [x] Build historical pilot PySpark transformations and Delta Lake tables.
+- [ ] Generalize and validate multi-city, multi-day transformations.
 - [ ] Expand validated sensor coverage across the ten cities.
 - [ ] Enable bounded daily scheduling and pipeline monitoring.
-- [ ] Create an interactive dashboard and explore natural-language analytics.
+- [x] Create a historical pilot dashboard and explore natural-language analytics.
+- [ ] Validate dashboard and natural-language analytics with new multi-city data.
 
 ## Limitations
 
@@ -415,6 +443,7 @@ These demonstrations do not deploy cloud resources or require AWS credentials. L
 - Cloud objects are not yet supported by the normal local downstream readers.
 - Local manifests and locks do not provide distributed transactions, crash-atomic cloud recovery or full idempotency.
 - Automated scheduling, production monitoring and account-wide quota enforcement are not implemented.
+- Per-run OpenAQ budgeting is in-memory; lower-level legacy calls may bypass it. Full execution-path and live budget validation remain pending.
 - The project targets free-service usage, but application limits do not guarantee a provider will never charge or restrict service.
 
 ## Data sources and security
