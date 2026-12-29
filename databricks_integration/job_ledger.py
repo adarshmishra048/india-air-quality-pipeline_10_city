@@ -832,6 +832,65 @@ def read_state(db):
             "Event predates job registration.",
         )
 
+        # Manual reconciliation records evidence without
+        # transferring ownership or releasing execution blocks.
+        if kind.startswith("RECONCILIATION:"):
+            parts = kind.split(":")
+
+            require(
+                len(parts) == 3,
+                "Invalid reconciliation event.",
+            )
+
+            _, proposed_status, evidence_sha256 = parts
+
+            require(
+                proposed_status in {"COMPLETED", "FAILED"},
+                "Invalid reconciliation outcome.",
+            )
+
+            h.validate_checksum(evidence_sha256)
+
+            require(
+                job["status"] in {
+                    "SUBMITTED",
+                    "MONITORING",
+                    "CANCEL_REQUESTED",
+                    "UNCERTAIN",
+                },
+                "Execution cannot be reconciled.",
+            )
+
+            require(
+                job["owner"] == owner,
+                "Reconciliation owner mismatch.",
+            )
+
+            validate_run_id(run_id)
+
+            require(
+                run_id == job["run_id"],
+                "Reconciliation run ID mismatch.",
+            )
+
+            require(
+                "manual_reconciliation" not in job,
+                "Execution reconciliation already recorded.",
+            )
+
+            job["manual_reconciliation"] = {
+                "proposed_status": proposed_status,
+                "evidence_sha256": evidence_sha256,
+                "recorded_at": stamp,
+                "evidence_source": "operator_supplied",
+                "provider_authenticated": False,
+                "execution_block_released": False,
+            }
+
+            job["last_event_at"] = stamp
+
+            continue
+
         require(
             job["status"] not in TERMINAL_STATES,
             "Terminal job cannot be modified.",
