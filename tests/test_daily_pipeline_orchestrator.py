@@ -16,6 +16,8 @@ from openaq_request_budget import (
     RequestBudgetExceeded,
 )
 
+from openaq_request_ledger import OpenAQRequestLedger, RequestLedgerError
+
 import daily_pipeline_orchestrator as daily
 
 
@@ -31,6 +33,8 @@ class DailyPipelineTests(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
 
         self.root = Path(self.temp_dir.name)
+
+        self.ledger_path = self.root / "usage.sqlite3"
 
         self.registry_dir = self.root / "registry"
         self.refreshed_registry = self.root / "refreshed_registry"
@@ -166,7 +170,9 @@ class DailyPipelineTests(unittest.TestCase):
             request_budget.reserve(MEASUREMENT_STAGE)
         return self.live_manifest_path
 
-    def run_pipeline(self, execute=False, authorize=None):
+    def run_pipeline(self, execute=False, authorize=None, initialize_ledger=True):
+        if execute and initialize_ledger and not self.ledger_path.exists():
+            OpenAQRequestLedger.initialize(self.ledger_path)
         return daily.run_daily_pipeline(
             registry_dir=self.registry_dir,
             extraction_date=self.extraction_date,
@@ -177,6 +183,7 @@ class DailyPipelineTests(unittest.TestCase):
             daily_run_dir=self.daily_run_dir,
             extraction_dir=self.extraction_dir,
             lock_path=self.root / "daily_pipeline.lock",
+            request_ledger_path=self.ledger_path,
         )
 
     def create_live_fixture(self):
@@ -295,6 +302,7 @@ class DailyPipelineTests(unittest.TestCase):
         )
 
         self.assertFalse(self.daily_run_dir.exists())
+        self.assertFalse(self.ledger_path.exists())
 
     def test_existing_successful_run_skipped(self):
         self.mock_find.return_value = (
@@ -641,6 +649,66 @@ class DailyPipelineTests(unittest.TestCase):
     # ========================================================
     # FILE INTEGRITY AND MANIFEST STORAGE
     # ========================================================
+
+    def test_missing_ledger_blocks_execution(self):
+        with self.assertRaises(RequestLedgerError):
+            self.run_pipeline(execute=True, initialize_ledger=False)
+        self.assertFalse(self.ledger_path.exists())
+        self.mock_refresh.assert_not_called()
+        self.mock_live.assert_not_called()
+        self.assertFalse(self.daily_run_dir.exists())
+
+    def test_corrupt_ledger_blocks_execution(self):
+        self.ledger_path.write_bytes(b"not a database")
+        with self.assertRaises(RequestLedgerError):
+            self.run_pipeline(execute=True)
+        self.mock_refresh.assert_not_called()
+        self.mock_live.assert_not_called()
+
+    def test_insufficient_cumulative_allowance(self):
+        OpenAQRequestLedger.initialize(self.ledger_path)
+        ledger = OpenAQRequestLedger(self.ledger_path, authorized=True)
+        for _ in range(31):
+            ledger.reserve(METADATA_STAGE)
+        with self.assertRaises(daily.DailyPipelineError):
+            self.run_pipeline(execute=True)
+        self.mock_refresh.assert_not_called()
+        self.assertEqual(ledger.snapshot()["daily_reserved"], 31)
+
+    def test_cumulative_manifest_accounting(self):
+        OpenAQRequestLedger.initialize(self.ledger_path)
+        ledger = OpenAQRequestLedger(self.ledger_path, authorized=True)
+        ledger.reserve(METADATA_STAGE)
+        self.create_live_fixture()
+        result = self.run_pipeline(execute=True)
+        self.assertTrue(result["persistent_accounting_enabled"])
+        usage = result["cumulative_request_budget_usage"]
+        self.assertEqual(usage["before"]["daily_reserved"], 1)
+        self.assertEqual(usage["after"]["daily_reserved"], 21)
+        self.assertEqual(usage["after"]["monthly_reserved"], 21)
+        self.assertFalse(usage["after"]["authorized"])
+        self.assertIsNone(usage["inspection_error"])
+        self.assertEqual(result["api_requests_made"], 20)
+        self.assertEqual(
+            self.read_daily_manifest()["cumulative_request_budget_usage"], usage
+        )
+
+    def test_deleted_ledger_preserves_original_failure(self):
+        def fail(*args, request_budget, **kwargs):
+            request_budget.reserve(METADATA_STAGE)
+            self.ledger_path.unlink()
+            raise RuntimeError("original refresh failure")
+
+        self.mock_refresh.side_effect = fail
+        with self.assertRaisesRegex(RuntimeError, "original refresh failure"):
+            self.run_pipeline(execute=True)
+        report = self.read_daily_manifest()
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["api_requests_made"], 1)
+        self.assertIsNotNone(
+            report["cumulative_request_budget_usage"]["inspection_error"]
+        )
+        self.assertFalse(self.ledger_path.exists())
 
     def test_file_hash_validation(self):
         path = self.root / "artifact.json"

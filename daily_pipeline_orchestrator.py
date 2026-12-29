@@ -10,6 +10,12 @@ from pathlib import Path
 
 from openaq_request_budget import OpenAQRequestBudget, RequestAuthorizationError
 
+from openaq_request_ledger import (
+    OpenAQRequestLedger,
+    DEFAULT_LEDGER_PATH,
+    RequestLedgerError,
+)
+
 from registry_loader import load_registries
 from refresh_pilot_sensor_metadata import refresh_registry
 from live_pipeline_orchestrator import run_live_pipeline
@@ -620,6 +626,7 @@ def _run_daily_pipeline(
     *,
     execute=False,
     authorize_openaq=False,
+    request_ledger_path=DEFAULT_LEDGER_PATH,
     live_run_dir=LIVE_RUN_DIR,
     daily_run_dir=DAILY_RUN_DIR,
     extraction_dir=EXTRACTION_DIR,
@@ -755,8 +762,14 @@ def _run_daily_pipeline(
     if authorize_openaq is not True:
         raise RequestAuthorizationError("Explicit OpenAQ authorization is required.")
 
-    request_budget = OpenAQRequestBudget(authorized=True)
+    ledger = OpenAQRequestLedger(request_ledger_path, authorized=True)
+    request_budget = OpenAQRequestBudget(authorized=True, request_ledger=ledger)
     budget_before = request_budget.snapshot()
+    cumulative_before = request_budget.cumulative_snapshot()
+    require(
+        cumulative_before["effective_remaining"] >= 2 * len(expected_identities),
+        "Insufficient cumulative allowance for minimum planned requests.",
+    )
 
     run_id = create_run_id()
 
@@ -781,6 +794,12 @@ def _run_daily_pipeline(
         "extraction_api_requests": None,
         "api_requests_made": None,
         "request_budget_protected": True,
+        "persistent_accounting_enabled": True,
+        "cumulative_request_budget_usage": {
+            "before": cumulative_before,
+            "after": None,
+            "inspection_error": None,
+        },
         "request_budget_reconciled": False,
         "request_budget_usage": {"before": budget_before, "after": budget_before},
         "live_run_manifest": None,
@@ -971,6 +990,8 @@ def _run_daily_pipeline(
             "Budget changed during offline artifact validation.",
         )
         complete_stage("artifact_validation")
+        # Inspect persistent accounting before declaring success.
+        request_budget.cumulative_snapshot()
         manifest["request_budget_reconciled"] = True
         manifest["status"] = "success"
 
@@ -1015,11 +1036,28 @@ def _run_daily_pipeline(
             "measurement_requests_consumed": budget_after["measurement_reserved"],
             "total_requests_consumed": budget_after["total_reserved"],
         }
+        # Global period totals are observational, not per-run deltas:
+        # other cooperating processes and UTC rollover may change them.
+        try:
+            manifest["cumulative_request_budget_usage"][
+                "after"
+            ] = request_budget.cumulative_snapshot()
+        except RequestLedgerError as error:
+            manifest["cumulative_request_budget_usage"]["inspection_error"] = str(error)
+            if manifest["status"] == "success":
+                manifest["status"] = "failed"
+                manifest["error"] = {
+                    "type": type(error).__name__,
+                    "message": str(error),
+                }
         manifest["completed_at"] = utc_now()
 
         write_daily_manifest(manifest_path, manifest)
 
         print(f"\nDaily run manifest: {manifest_path}")
+
+    if manifest["status"] == "failed":
+        raise DailyPipelineError("Final persistent ledger inspection failed.")
 
     # --------------------------------------------------------
     # Daily pipeline summary
@@ -1062,6 +1100,7 @@ def run_daily_pipeline(
     *,
     execute=False,
     authorize_openaq=False,
+    request_ledger_path=DEFAULT_LEDGER_PATH,
     live_run_dir=LIVE_RUN_DIR,
     daily_run_dir=DAILY_RUN_DIR,
     extraction_dir=EXTRACTION_DIR,
@@ -1126,6 +1165,7 @@ def run_daily_pipeline(
                 min_coverage=min_coverage,
                 execute=True,
                 authorize_openaq=authorize_openaq,
+                request_ledger_path=request_ledger_path,
                 live_run_dir=live_run_dir,
                 daily_run_dir=daily_run_dir,
                 extraction_dir=extraction_dir,

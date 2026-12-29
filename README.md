@@ -10,7 +10,7 @@ The project currently focuses on PM2.5. The local pipeline is working, and the f
 
 ## Current status
 
-**Last updated: December 28, 2026**
+**Last updated: December 29, 2026**
 
 | Component                                        | Status                                        |
 | ------------------------------------------------ | --------------------------------------------- |
@@ -22,7 +22,8 @@ The project currently focuses on PM2.5. The local pipeline is working, and the f
 | Historical OpenAQ cloud ingestion                | One-time pilot completed and verified         |
 | Telegram notifications                           | Verified for compatibility testing            |
 | OpenAQ per-run request budget                    | Implemented; offline tests passed             |
-| Automated tests                                  | 3,036 passed, plus 386 subtests (full run)    |
+| OpenAQ persistent cumulative accounting          | Implemented; offline tests passed             |
+| Automated tests                                  | 3,094 passed, plus 386 subtests (full run)    |
 | AWS S3 and Lambda                                | Local simulations only                        |
 | Automated cloud ingestion                        | Not enabled                                   |
 | Databricks, PySpark and Delta Lake               | Historical single-sensor pilot verified       |
@@ -52,6 +53,8 @@ flowchart TD
     B[City, location and sensor registries] --> C
     O[Daily orchestrator] --> L[Lock and recovery checks]
     L --> Q[Shared OpenAQ request budget]
+    Q --> P[SQLite cumulative reservation ledger]
+    P --> Q
     Q --> R[Metadata refresh]
     R --> C
     Q --> C
@@ -91,6 +94,7 @@ Spark processing, Delta tables and the dashboard have been exercised for the his
 | JSON, gzip and SHA-256                  | Raw storage, compression and integrity verification |
 | Supabase Storage and boto3              | S3-compatible object storage                        |
 | pytest, unittest.mock                   | Regression tests and simulated external services    |
+| SQLite                                  | Persistent local OpenAQ request reservations        |
 | Linux fcntl                             | Local pipeline locking                              |
 | Git and GitHub Actions                  | Version control and continuous integration          |
 | Telegram Bot API                        | Compatibility test notifications                    |
@@ -204,6 +208,7 @@ The main files and packages are organised as follows (individual maintenance scr
 │   ├── discovery/
 │   ├── metadata/
 │   └── reference/
+├── openaq_request_ledger.py
 ├── openaq_request_budget.py
 ├── openaq_budgeted_session.py
 ├── openaq_measurements.py
@@ -293,7 +298,7 @@ python daily_pipeline_orchestrator.py \
 
 ### 2. Daily execution authorization
 
-The daily entry point now requires both `--execute` and `--authorize-openaq` for authorized live extraction (or `execute=True` and `authorize_openaq=True` through the Python interface). Execution intent alone does not authorize network requests.
+The daily entry point requires an existing valid persistent request ledger for new live runs, and both `--execute` and `--authorize-openaq` for authorized live extraction (or `execute=True` and `authorize_openaq=True` through the Python interface). Execution intent alone does not authorize network requests.
 
 **Current development restriction:** The request-budget milestone is approved for implementation and offline testing only. Do not enable either live flag or run lower-level live extraction to reproduce test results. Continue using the dry-run command above until a separate live run is explicitly approved.
 
@@ -354,13 +359,35 @@ The budget reserves an attempt before HTTP transport. Failed attempts are not re
 
 The daily orchestrator passes the same budget instance to both stages, reconciles reported counts against reservation snapshots, and revokes authorization at finalization. Failure and interruption reports preserve reservation counts when finalization completes. Measurement records preserve `request_budget_protected`, `request_budget_reconciled`, `client_reported_api_attempts` and `request_budget_usage`; `api_requests_made` represents reservations on the protected path, not necessarily successful HTTP responses. The extraction manifest sums these record counts. Offline processing does not require additional OpenAQ requests.
 
-The limits apply only to the protected path and one budget instance. They are not persistent across processes or restarts, provider-enforced quotas, spending caps or permission to make live requests. Lower-level legacy paths may bypass this protection. Abrupt process termination or storage failure can prevent final accounting from being persisted. The manifest writer preserves budget fields but does not independently validate all budget invariants or guarantee crash-atomic writes.
+The per-run counters remain in memory. The daily entry point now additionally requires persistent cumulative accounting, described below. Lower-level legacy paths may bypass both protections. Abrupt termination or storage failure can prevent final manifest reporting. The extraction manifest writer preserves budget fields but does not independently validate all budget invariants or guarantee crash-atomic writes.
+
+### Persistent OpenAQ request ledger — December 29, 2026
+
+`OpenAQRequestLedger` uses SQLite to persist request reservations across cooperating processes and restarts using the same local database. The daily orchestrator attaches this ledger to the shared per-run budget. A reservation is committed before HTTP transport; failures do not refund reservations.
+
+| Scope                | Maximum reservations |
+| -------------------- | -------------------: |
+| Metadata per run     |                   20 |
+| Measurements per run |                   30 |
+| Combined per run     |                   50 |
+| UTC calendar day     |                   50 |
+| UTC calendar month   |                1,550 |
+
+The cumulative limits count reservations in the current UTC periods, not the historical measurement date. A new daily execution requires at least 20 available cumulative reservations before metadata refresh; retries and pagination can require more. This preflight is not a guarantee of completion. Each protected attempt is checked again at reservation time.
+
+The default database path is `data/metadata/openaq_request_ledger/usage.sqlite3`. Initialization is explicit and separate from execution, using `OpenAQRequestLedger.initialize`; existing databases must not be overwritten. A missing or invalid ledger blocks new live daily execution. Dry runs do not initialize the database, and validated duplicate runs can be skipped without consuming reservations. **The real ledger has not been authorized for initialization. Do not initialize it or enable live execution at this stage.**
+
+SQLite write transactions serialize reservations, and update/delete triggers protect reservation rows against ordinary accidental changes. Daily manifests record cumulative snapshots separately from per-run usage. The snapshots can include other cooperating runs and can change across UTC boundaries. Failure handling preserves the original pipeline exception if the final cumulative snapshot cannot be read.
+
+Offline verification includes 40 ledger tests, 13 combined integration tests and 31 daily orchestrator tests. Independent-process contention was also tested using a temporary database. The full local regression passed 3,094 tests and 386 subtests.
+
+These are application-level ceilings, not provider-enforced quotas or spending caps. The ledger does not count earlier requests or requests made outside the protected path. It does not provide distributed coordination across separate databases or hosts, comprehensive tamper protection, or protection against clock manipulation. Preserve the database and its history; never delete, replace or reset it to regain allowance. Live multi-city execution remains unverified.
 
 ### Historical Databricks and analytics pilot — December 28, 2026
 
 The existing Delhi sensor 12234778 data for December 15, 2026 UTC was processed through Delta Bronze, Silver and Gold in Databricks Free Edition. The pilot has 88 Bronze records, 88 Silver records and one Gold sensor-day summary. The Gold summary reports mean PM2.5 of 155.59 µg/m³, minimum 64, maximum 274 and coverage of 91.67%. The historical validation reported 247 passing checks. The dashboard **India Air Quality Analytics** and the Genie space **Daily Air Quality Insights** were exercised against this historical data only.
 
-The original one-time download reservation is consumed; do not reset it or rerun the original ingestion notebook using Run all. Automated transfer of new multi-city batches, generalized processing, scheduling and cumulative quota enforcement remain pending. The historical notebook checks are separate from the local pytest suite.
+The original one-time download reservation is consumed; do not reset it or rerun the original ingestion notebook using Run all. Automated transfer of new multi-city batches, generalized processing, scheduling and cumulative cloud-storage/account-wide quota enforcement remain pending. The historical notebook checks are separate from the local pytest suite.
 
 ## Testing and CI
 
@@ -371,16 +398,16 @@ python -m pytest tests/ -q --strict-config --strict-markers
 python -m pip check
 ```
 
-The latest reported full local run (December 28, 2026), before six additional manifest tests were added, completed with:
+The latest reported full local run (December 29, 2026), using `python -m pytest -q`, completed with:
 
 | Result                                |        Count |
 | ------------------------------------- | -----------: |
-| Tests passed                          |        3,036 |
+| Tests passed                          |        3,094 |
 | Subtests passed (reported separately) |          386 |
 | Failures                              |            0 |
-| Runtime                               | 3.90 seconds |
+| Runtime                               | 4.44 seconds |
 
-The extraction manifest suite passed all 34 tests and 24 subtests, including six new budget compatibility tests. Across the seven affected suites, 231 tests passed independently. The final full regression verified 3,036 tests and 386 subtests with zero failures in 3.90 seconds. The actual ten-city CLI dry run for December 27 UTC reported zero API requests and zero data files created. Complete execution-path integration and live budget behaviour remain unverified.
+The previous December 28 baseline was 3,036 tests and 386 subtests, including the six additional extraction manifest tests. This milestone adds 58 tests: 40 ledger tests, 13 combined integration tests and five additional daily orchestrator tests. Across the five targeted suites, 195 tests passed. The actual ten-city CLI dry run for December 27 UTC, before persistent accounting was integrated, reported zero API requests and zero data files created. The updated dry-run behavior has been tested offline. Live budget behavior and full real-data execution remain unverified; CI verification of this milestone is pending.
 
 The suite covers extraction, registries, data quality, replay, concurrency, recovery, storage guards, compression, compatibility scenarios, Telegram, controlled ingestion and persistent reservation handling. Unit tests and mocked operations are distinct from the live cloud milestones described above.
 
@@ -423,7 +450,8 @@ These demonstrations do not deploy cloud resources or require AWS credentials. L
 - [x] Verify Supabase S3-compatible storage and Telegram notifications.
 - [x] Complete the one-time historical OpenAQ cloud ingestion pilot.
 - [ ] Establish a safe, repeatable cloud ingestion and manifest workflow.
-- [ ] Add persistent cumulative usage monitoring and distributed execution protection.
+- [x] Implement and offline-test persistent local OpenAQ cumulative request accounting.
+- [ ] Add cumulative cloud-storage usage monitoring and distributed execution protection.
 - [x] Connect verified historical pilot data to Databricks.
 - [x] Implement and offline-test per-run OpenAQ request budgeting.
 - [ ] Generalize cloud-to-Databricks transfer for new batches.
@@ -443,7 +471,7 @@ These demonstrations do not deploy cloud resources or require AWS credentials. L
 - Cloud objects are not yet supported by the normal local downstream readers.
 - Local manifests and locks do not provide distributed transactions, crash-atomic cloud recovery or full idempotency.
 - Automated scheduling, production monitoring and account-wide quota enforcement are not implemented.
-- Per-run OpenAQ budgeting is in-memory; lower-level legacy calls may bypass it. Full execution-path and live budget validation remain pending.
+- OpenAQ cumulative accounting is mandatory for new live daily runs but local to the shared SQLite ledger. Legacy calls can bypass it; provider-wide enforcement and live execution validation remain pending.
 - The project targets free-service usage, but application limits do not guarantee a provider will never charge or restrict service.
 
 ## Data sources and security
@@ -453,7 +481,7 @@ These demonstrations do not deploy cloud resources or require AWS credentials. L
 
 Environment files, generated datasets, virtual environments, local reports, logs and caches are excluded from Git. The repository contains source code, not a complete backup of the local datasets or the ingestion ledger.
 
-Keep secrets out of commits and logs, and preserve the ledger and reports when backing up local data. Production credentials, normal cloud writes and scheduled cloud execution should remain disabled until the relevant safety and recovery controls are in place.
+Keep secrets out of commits and logs, and preserve both the Supabase reservation ledger and the OpenAQ request ledger (once separately authorized and initialized), along with reports, when backing up local data. Production credentials, normal cloud writes and scheduled cloud execution should remain disabled until the relevant safety and recovery controls are in place.
 
 ## Author
 

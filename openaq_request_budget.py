@@ -1,3 +1,4 @@
+
 """Shared request-budget protection for OpenAQ development ingestion."""
 
 from threading import Lock
@@ -43,6 +44,9 @@ class OpenAQRequestBudget:
     Every request attempt must be reserved before transmission.
     Failed requests and retries consume the budget.
     Reservations are never refunded.
+
+    An optional persistent ledger enforces cumulative UTC
+    daily and monthly request limits across cooperating processes.
     """
 
     def __init__(
@@ -52,6 +56,7 @@ class OpenAQRequestBudget:
         measurement_limit=MEASUREMENT_REQUEST_LIMIT,
         total_limit=TOTAL_REQUEST_LIMIT,
         authorized=False,
+        request_ledger=None,
     ):
         self._validate_limit(
             "metadata_limit",
@@ -79,6 +84,25 @@ class OpenAQRequestBudget:
 
         if measurement_limit > total_limit:
             raise ValueError("Measurement limit cannot exceed the total limit.")
+
+        # Import lazily to avoid a circular module dependency.
+        if request_ledger is not None:
+            from openaq_request_ledger import OpenAQRequestLedger
+
+            if not isinstance(
+                request_ledger,
+                OpenAQRequestLedger,
+            ):
+                raise TypeError("Invalid persistent OpenAQ request ledger.")
+
+            ledger_snapshot = request_ledger.snapshot()
+
+            if authorized and ledger_snapshot["authorized"] is not True:
+                raise RequestAuthorizationError(
+                    "Persistent request ledger is not authorized."
+                )
+
+        self._request_ledger = request_ledger
 
         self._limits = MappingProxyType(
             {
@@ -132,10 +156,22 @@ class OpenAQRequestBudget:
             total_reserved = sum(self._reserved.values())
 
             if total_reserved >= self._total_limit:
-                raise RequestBudgetExceeded("Total OpenAQ request budget exhausted.")
+                raise RequestBudgetExceeded(
+                    "Total OpenAQ request budget exhausted."
+                )
 
             if self._reserved[stage] >= self._limits[stage]:
-                raise RequestBudgetExceeded(f"OpenAQ {stage} request budget exhausted.")
+                raise RequestBudgetExceeded(
+                    f"OpenAQ {stage} request budget exhausted."
+                )
+
+            # Persist the cumulative reservation before updating
+            # the in-memory counters or permitting transmission.
+            #
+            # Any ledger error blocks the HTTP request.
+            # A committed reservation is never refunded.
+            if self._request_ledger is not None:
+                self._request_ledger.reserve(stage)
 
             self._reserved[stage] += 1
 
@@ -156,13 +192,15 @@ class OpenAQRequestBudget:
             "metadata_limit": self._limits[METADATA_STAGE],
             "metadata_reserved": self._reserved[METADATA_STAGE],
             "metadata_remaining": min(
-                self._limits[METADATA_STAGE] - self._reserved[METADATA_STAGE],
+                self._limits[METADATA_STAGE]
+                - self._reserved[METADATA_STAGE],
                 total_remaining,
             ),
             "measurement_limit": self._limits[MEASUREMENT_STAGE],
             "measurement_reserved": self._reserved[MEASUREMENT_STAGE],
             "measurement_remaining": min(
-                self._limits[MEASUREMENT_STAGE] - self._reserved[MEASUREMENT_STAGE],
+                self._limits[MEASUREMENT_STAGE]
+                - self._reserved[MEASUREMENT_STAGE],
                 total_remaining,
             ),
             "total_limit": self._total_limit,
@@ -171,10 +209,37 @@ class OpenAQRequestBudget:
         }
 
     def snapshot(self):
-        """Return an independent snapshot of the budget."""
+        """Return an independent per-run budget snapshot."""
 
         with self._lock:
             return self._snapshot_unlocked()
+
+    # --------------------------------------------------------
+    # PERSISTENT BUDGET INSPECTION
+    # --------------------------------------------------------
+
+    @property
+    def persistent_accounting_enabled(self):
+        """Indicate whether a persistent ledger is attached."""
+
+        return self._request_ledger is not None
+
+    def cumulative_snapshot(self):
+        """Return current cumulative usage, if configured."""
+
+        with self._lock:
+
+            if self._request_ledger is None:
+                return None
+
+            result = self._request_ledger.snapshot()
+
+            result["authorized"] = (
+                self._authorized
+                and result["authorized"]
+            )
+
+            return result
 
     # --------------------------------------------------------
     # AUTHORIZATION REVOCATION
