@@ -19,6 +19,12 @@ from pathlib import Path
 import re
 import stat
 
+from supabase_integration.registry_identity import (
+    decode_registry,
+    validate_registry,
+    validate_identity,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CITIES = frozenset(
     {
@@ -430,9 +436,12 @@ def _prepare(live_manifest, root):
     registry_path = local_path(root, live["registry_dir"], registry_prefix)
     # Bind the exact registry artifacts without calling a loader or an API.
     registry_sha256 = {}
+    registry_documents = {}
     for filename in ("cities.json", "locations.json", "sensors.json", "manifest.json"):
         data = read_bounded(root, registry_path / filename, MAX_MANIFEST_BYTES)
         registry_sha256[filename] = sha256(data)
+        registry_documents[filename] = decode_registry(data)
+    registry_inventory = validate_registry(registry_documents)
 
     records = list_of_size(extraction["extractions"], MAX_OBJECTS, "extractions")
     cities = set()
@@ -455,6 +464,7 @@ def _prepare(live_manifest, root):
             sensor not in sensors and location not in locations,
             "Duplicate sensor or location.",
         )
+        validate_identity(registry_inventory, city, sensor, location)
         cities.add(city)
         sensors.add(sensor)
         locations.add(location)

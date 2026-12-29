@@ -57,8 +57,56 @@ def build_batch(tmp_path):
     registry = root / "data/discovery/refreshed_pilot_registries/test"
     silver = root / "data/silver/openaq/measurements/batch.json"
     gold = root / "data/gold/openaq/daily_summary_batches/batch.json"
-    for name in ("cities.json", "locations.json", "sensors.json", "manifest.json"):
-        write(registry / name, {"test": name})
+    cities, locations, sensors = [], [], []
+    for i, city in enumerate(sorted(d.CITIES), 1):
+        cities.append(
+            dict(city_id=city, city_name=city.capitalize(), country_code="IN")
+        )
+        locations.append(
+            dict(
+                location_id=200 + i,
+                city_id=city,
+                development_enabled=True,
+                production_enabled=False,
+                pipeline_status="enabled_for_testing",
+                is_monitor=True,
+                is_mobile=False,
+            )
+        )
+        sensors.append(
+            dict(
+                sensor_id=100 + i,
+                location_id=200 + i,
+                city_id=city,
+                development_ingestion_eligible=True,
+                pipeline_enabled=True,
+                production_enabled=False,
+                activation_scope="development_pilot",
+                parameter="pm25",
+                parameter_id=2,
+                unit="µg/m³",
+                standard_unit="µg/m³",
+                conversion_factor=1.0,
+            )
+        )
+    write(registry / "cities.json", cities)
+    write(registry / "locations.json", locations)
+    write(registry / "sensors.json", sensors)
+    write(
+        registry / "manifest.json",
+        dict(
+            activation_scope="development_pilot",
+            target_parameter="pm25",
+            standard_unit="µg/m³",
+            sensors_per_city=1,
+            selected_cities=10,
+            selected_locations=10,
+            selected_sensors=10,
+            pipeline_enabled_sensors=10,
+            production_enabled_sensors=0,
+            selected_sensor_ids=[row["sensor_id"] for row in sensors],
+        ),
+    )
     write(silver, {"synthetic": True})
     write(gold, {"synthetic": True})
     rows, snapshot, raw_paths = [], [], []
