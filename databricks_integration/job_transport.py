@@ -557,6 +557,8 @@ def submit_daily_job(
     live_manifest,
     *,
     expected_plan_sha256,
+    expected_request_sha256=None,
+    expected_report_sha256=None,
     authorized=False,
     project_root=PROJECT_ROOT,
 ):
@@ -567,6 +569,19 @@ def submit_daily_job(
     root = Path(project_root).absolute()
 
     checksum = h.validate_checksum(expected_plan_sha256)
+
+    # Validate independent orchestration approvals.
+
+    require(
+        (expected_request_sha256 is None) == (expected_report_sha256 is None),
+        "Request and report approvals must be supplied together.",
+    )
+
+    if expected_request_sha256 is not None:
+
+        h.validate_checksum(expected_request_sha256)
+
+        h.validate_checksum(expected_report_sha256)
 
     # Validate local CLI prerequisites before consuming
     # any persistent submission allowance.
@@ -583,6 +598,22 @@ def submit_daily_job(
     )
 
     request = j.validate_handoff(handoff)
+
+    # Bind the reconstructed handoff to the independently
+    # approved orchestration evidence before consuming
+    # any persistent submission allowance.
+
+    if expected_request_sha256 is not None:
+
+        require(
+            handoff["request_sha256"] == expected_request_sha256,
+            "Approved request checksum mismatch.",
+        )
+
+        require(
+            handoff["report_sha256"] == expected_report_sha256,
+            "Approved report checksum mismatch.",
+        )
 
     command = build_command(request)
 
