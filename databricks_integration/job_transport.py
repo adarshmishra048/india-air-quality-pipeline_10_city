@@ -182,11 +182,108 @@ def build_command(request):
     )
 
 
+def build_monitor_command(run_id):
+    """Construct one deterministic status request."""
+
+    j.validate_run_id(run_id)
+
+    return (
+        str(CLI_PATH),
+        "jobs",
+        "get-run",
+        str(run_id),
+        "--profile",
+        h.AUTH_PROFILE,
+        "--output",
+        "json",
+    )
+
+
+def build_cancel_command(run_id):
+    """Construct one nonblocking cancellation request."""
+
+    j.validate_run_id(run_id)
+
+    return (
+        str(CLI_PATH),
+        "jobs",
+        "cancel-run",
+        str(run_id),
+        "--no-wait",
+        "--profile",
+        h.AUTH_PROFILE,
+        "--output",
+        "json",
+    )
+
+
+def validate_run_command(command):
+    """Validate monitoring and cancellation commands."""
+
+    require(
+        isinstance(command, tuple) and len(command) in {8, 9},
+        "Invalid Databricks run command structure.",
+    )
+
+    require(
+        all(type(value) is str for value in command),
+        "Invalid Databricks run command arguments.",
+    )
+
+    require(
+        command[:2] == (str(CLI_PATH), "jobs"),
+        "Unexpected Databricks executable or command.",
+    )
+
+    require(
+        command[2] in {"get-run", "cancel-run"},
+        "Unexpected Databricks run operation.",
+    )
+
+    raw_run_id = command[3]
+
+    require(
+        0 < len(raw_run_id) <= 19 and raw_run_id.isascii() and raw_run_id.isdecimal(),
+        "Invalid Databricks run ID.",
+    )
+
+    run_id = int(raw_run_id)
+
+    try:
+        j.validate_run_id(run_id)
+
+    except j.JobLedgerError:
+        raise JobTransportError("Invalid Databricks run ID.") from None
+
+    if command[2] == "get-run":
+        expected = build_monitor_command(run_id)
+
+    else:
+        expected = build_cancel_command(run_id)
+
+    require(
+        command == expected,
+        "Databricks run command reconstruction mismatch.",
+    )
+
+    return command
+
+
 def validate_command(command):
     """Reject unexpected executable arguments."""
 
     require(
-        isinstance(command, tuple) and len(command) == 11,
+        isinstance(command, tuple) and len(command) >= 3,
+        "Invalid Databricks command structure.",
+    )
+
+    if command[2] in ("get-run", "cancel-run"):
+        return validate_run_command(command)
+
+    # Preserve the existing submission validation.
+
+    require(
+        len(command) == 11,
         "Invalid Databricks command structure.",
     )
 
@@ -364,7 +461,7 @@ def execute_cli(
         )
 
         require(
-            bool(stdout),
+            bool(stdout) or command[2] == "cancel-run",
             "Databricks CLI returned an empty response.",
         )
 
