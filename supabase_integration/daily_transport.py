@@ -110,10 +110,14 @@ def persist_report(path, report):
         os.close(fd)
 
 
-def execute_daily(live_manifest, *, expected_plan_sha256, authorized=False):
-    """Execute a freshly prepared, explicitly approved plan exactly once."""
+def execute_daily(
+    live_manifest, *, expected_plan_sha256, authorized=False,
+    recover_unclaimed=False,
+):
+    """Execute a fresh or explicitly approved unclaimed plan."""
     authorize(authorized)
     try:
+        require(type(recover_unclaimed) is bool, "Invalid recovery authorization.")
         plan, objects = planner.prepare_daily_batch(live_manifest)
         plan = validate_plan(plan)
         checksum = planner.plan_sha256(plan)
@@ -122,13 +126,40 @@ def execute_daily(live_manifest, *, expected_plan_sha256, authorized=False):
         prepared = convert_objects(plan, objects, config)
         ledger = DailyIngestionLedger()
         before = ledger.snapshot()
-        require(plan["date_scope"] not in before["batches"], "Date already registered.")
-        require(not any(b["status"] in ("IN_PROGRESS", "FAILED") for b in before["batches"].values()),
+        scope = plan["date_scope"]
+        require(not any(b["status"] in ("IN_PROGRESS", "FAILED")
+                        for b in before["batches"].values()),
                 "Unresolved execution blocks daily transport.")
+        existing = before["batches"].get(scope)
+        if recover_unclaimed:
+            require(existing is not None, "No registered plan available for recovery.")
+            require(existing["status"] == "AVAILABLE", "Only unclaimed plans may be recovered.")
+            require(existing["plan_sha256"] == checksum, "Recovery plan checksum mismatch.")
+            expected_states = {obj["key"]: "AVAILABLE" for obj in plan["objects"]}
+            require(existing["object_states"] == expected_states, "Recovery object states mismatch.")
+        else:
+            require(existing is None, "Date already registered.")
+
+        instant = datetime.now(timezone.utc)
+        daily_used = before["usage"].get(instant.date().isoformat(), [0] * 5)
+        monthly_used = before["usage"].get(instant.strftime("%Y-%m"), [0] * 5)
+        required_budget = (
+            plan["max_upload_attempts"], plan["max_download_attempts"],
+            plan["max_cloud_requests"], plan["max_upload_bytes"],
+            plan["max_download_read_bytes"],
+        )
+        for used, limits in ((daily_used, before["daily_limits"]),
+                             (monthly_used, before["monthly_limits"])):
+            require(all(consumed + required <= limit
+                        for consumed, required, limit in zip(used, required_budget, limits, strict=True)),
+                    "Insufficient remaining ingestion budget.")
+
         path = report_path_for(plan)
         authorize(authorized)
-        require(ledger.register(plan, authorized=True) == checksum, "Registration checksum mismatch.")
-        ledger.claim(plan["date_scope"], expected_plan_sha256=checksum, authorized=True)
+        if not recover_unclaimed:
+            require(ledger.register(plan, authorized=True) == checksum,
+                    "Registration checksum mismatch.")
+        ledger.claim(scope, expected_plan_sha256=checksum, authorized=True)
     except Exception:
         raise DailyTransportError("Daily preflight or claim failed; inspect ledger before proceeding.") from None
 
