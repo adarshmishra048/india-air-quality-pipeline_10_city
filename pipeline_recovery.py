@@ -90,6 +90,7 @@ def inspect_previous_runs(
 
     successful_runs = []
     unresolved_runs = []
+    reconciled_runs = []
 
     directories = (
         ("live", Path(live_run_dir)),
@@ -134,6 +135,17 @@ def inspect_previous_runs(
 
             else:
 
+                # Only a strictly verified, explicitly approved local receipt
+                # can reconcile a failed daily run. All other failures remain blocked.
+                if run_type == "daily" and status == "failed":
+                    from pipeline_manual_recovery import verified_receipt
+
+                    receipt = verified_receipt(path, live_run_dir)
+                    if receipt is not None:
+                        record["recovery_reason"] = "approved_zero_request_failure"
+                        reconciled_runs.append(record)
+                        continue
+
                 record["recovery_reason"] = (
                     "incomplete_or_failed_run"
                     if isinstance(status, str) and status in VALID_STATUSES
@@ -149,6 +161,8 @@ def inspect_previous_runs(
         "successful_count": len(successful_runs),
         "unresolved_count": len(unresolved_runs),
         "recovery_required": bool(unresolved_runs),
+        **({"reconciled_runs": reconciled_runs, "reconciled_count": len(reconciled_runs)}
+           if reconciled_runs else {}),
     }
 
 

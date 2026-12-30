@@ -630,6 +630,7 @@ def _run_daily_pipeline(
     live_run_dir=LIVE_RUN_DIR,
     daily_run_dir=DAILY_RUN_DIR,
     extraction_dir=EXTRACTION_DIR,
+    lock_path=DEFAULT_LOCK_PATH,
 ):
     registry_dir = Path(registry_dir)
 
@@ -664,6 +665,20 @@ def _run_daily_pipeline(
         live_run_dir=live_run_dir,
         daily_run_dir=daily_run_dir,
     )
+
+    if recovery_report.get("reconciled_count"):
+        # Do not use an approved receipt with a different ledger, extraction
+        # history or lock than the one used to establish recovery eligibility.
+        meta = Path(daily_run_dir).absolute().parent
+        for actual, expected in (
+            (request_ledger_path, meta / "openaq_request_ledger/usage.sqlite3"),
+            (extraction_dir, meta / "extraction_manifests"),
+            (lock_path, meta / "pipeline_locks/daily_pipeline.lock"),
+        ):
+            require(Path(actual).absolute() == expected and
+                    not any(p.is_symlink() for p in (expected, *expected.parents)),
+                    "Recovery receipt requires canonical execution paths.")
+        print(f"Explicitly reconciled failed runs: {recovery_report['reconciled_count']}")
 
     print("Successful previous manifests: " f"{recovery_report['successful_count']}")
 
@@ -761,6 +776,11 @@ def _run_daily_pipeline(
 
     if authorize_openaq is not True:
         raise RequestAuthorizationError("Explicit OpenAQ authorization is required.")
+
+    # Check presence only; no HTTP request and never print the credential.
+    # Do this before creating any daily/refresh manifest or reserving requests.
+    if not os.getenv("OPENAQ_API_KEY", "").strip():
+        raise RuntimeError("OPENAQ_API_KEY environment variable is not set.")
 
     ledger = OpenAQRequestLedger(request_ledger_path, authorized=True)
     request_budget = OpenAQRequestBudget(authorized=True, request_ledger=ledger)
@@ -1129,6 +1149,8 @@ def run_daily_pipeline(
             extraction_date=extraction_date,
             min_coverage=min_coverage,
             execute=False,
+            request_ledger_path=request_ledger_path,
+            lock_path=lock_path,
             live_run_dir=live_run_dir,
             daily_run_dir=daily_run_dir,
             extraction_dir=extraction_dir,
@@ -1166,6 +1188,7 @@ def run_daily_pipeline(
                 execute=True,
                 authorize_openaq=authorize_openaq,
                 request_ledger_path=request_ledger_path,
+                lock_path=lock_path,
                 live_run_dir=live_run_dir,
                 daily_run_dir=daily_run_dir,
                 extraction_dir=extraction_dir,
