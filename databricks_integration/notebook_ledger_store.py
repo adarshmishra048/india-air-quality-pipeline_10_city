@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from pathlib import Path
 
 from databricks_integration import (
     notebook_download_ledger as l,
@@ -306,10 +307,33 @@ class NotebookLedgerStore:
             "production_enabled": False,
         }
 
-    def reserve(self, parameters):
+    def reserve(self, parameters, *, history_root=None):
+        """Reserve against one exact CAS snapshot, after historical evidence checks.
+
+        A history root is mandatory for the live Delta backend and must be the
+        fixed daily Volume. The optional offline-only path preserves the pure
+        ledger policy/coordinator interface for injected simulation backends.
+        The daily runtime always supplies a history root, including in tests.
+        """
+        if isinstance(self.backend, DeltaControlBackend):
+            from databricks_integration import notebook_daily_runtime as r
+
+            require(
+                history_root is not None and Path(history_root) == r.VOLUME_ROOT,
+                "Live reservation requires the fixed historical evidence root.",
+            )
 
         current_row, document = self.read()
 
+        if history_root is not None:
+            # Lazy import avoids the runtime/store dependency cycle. This is a
+            # fixed verifier, not a caller-supplied approval callback.
+            from databricks_integration import notebook_medallion_runtime as m
+
+            m.verify_completed_batches(history_root, document)
+
+        # Never read a fresh document here. Both the prepared transition and
+        # the CAS predicate must bind to the exact snapshot checked above.
         prepared = l.prepare_control_reservation(
             document,
             parameters,

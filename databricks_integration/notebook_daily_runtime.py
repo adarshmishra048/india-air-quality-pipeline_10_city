@@ -130,6 +130,9 @@ def completed_record(validated, document):
 
 def bronze_inputs(validated, document, root):
     record = completed_record(validated, document)
+    from databricks_integration import notebook_medallion_runtime as m
+
+    m.verify_completed_batches(root, document, active_scope=validated["date_scope"])
     inputs = []
     for obj in validated["plan"]["objects"]:
         path = raw_destination(root, validated, obj)
@@ -164,7 +167,7 @@ def _run_ingestion(parameters, *, store, root, make_client, check_authorized):
         result = store.transition(execution_id=execution_id, target_status=status, **kwargs)
         require(result["persistence_confirmed"] is True, "Transition unconfirmed.")
     try:
-        reservation = store.reserve(parameters)
+        reservation = store.reserve(parameters, history_root=root)
         require(reservation["persistence_confirmed"] is True, "Reservation unconfirmed.")
         execution_id = reservation["execution_id"]
         verify("RESERVED")

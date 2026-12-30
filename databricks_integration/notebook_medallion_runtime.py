@@ -94,22 +94,38 @@ def verify_pair(root, v, record, stage, upstream=None):
             "Completion binding mismatch.")
     return completed
 
-def verify_chain(root, v, document, stage):
-    require(stage in APPROVAL_KEYS, "Unknown stage.")
-    record = r.completed_record(v, document)
-    # A different unfinished daily batch blocks downstream progression. The
-    # validated ledger supplies safe path components; never list the Volume.
+def verify_completed_batches(root, document, *, active_scope=None):
+    """Read-only admission check for every prior daily ledger record.
+
+    The reservation caller supplies the decoded document from its own CAS read
+    and never excludes a scope. Downstream callers may exclude their already
+    validated current batch, whose predecessor evidence they verify separately.
+    """
+    document = l.validate_control_document(document)
+    # A completed daily batch always retains ten Gold rows. Even ignoring
+    # historical pilot rows, a new batch cannot fit beyond this existing cap.
+    # Bound evidence I/O before opening any prior path.
+    planned_batches = len(document["records"]) + (1 if active_scope is None else 0)
+    require(planned_batches <= MAX_SUMMARY_ROWS // n.MAX_OBJECTS,
+            "Daily evidence history exceeds Gold row ceiling; review required.")
+    # The validated ledger supplies safe path components; never list the Volume
+    # or inspect pilot paths. Missing or partial evidence fails closed.
     for prior in document["records"]:
-        if prior["date_scope"] == v["date_scope"]:
+        if active_scope is not None and prior["date_scope"] == active_scope:
             continue
-        require(prior["status"]=="COMPLETED", "Prior batch requires review.")
+        require(prior["status"] == "COMPLETED", "Prior batch requires review.")
         prior_v = {"date_scope":prior["date_scope"], "plan_sha256":prior["plan_sha256"],
                    "plan":{"measurement_date_utc":prior["measurement_date_utc"],
                            "extraction_run_id":prior["extraction_run_id"],
                            "total_measurements":prior["expected_measurements"]}}
-        prior_bronze=verify_pair(root,prior_v,prior,"bronze")
-        prior_silver=verify_pair(root,prior_v,prior,"silver",prior_bronze)
-        verify_pair(root,prior_v,prior,"gold",prior_silver)
+        prior_bronze = verify_pair(root, prior_v, prior, "bronze")
+        prior_silver = verify_pair(root, prior_v, prior, "silver", prior_bronze)
+        verify_pair(root, prior_v, prior, "gold", prior_silver)
+
+def verify_chain(root, v, document, stage):
+    require(stage in APPROVAL_KEYS, "Unknown stage.")
+    record = r.completed_record(v, document)
+    verify_completed_batches(root, document, active_scope=v["date_scope"])
     bronze = verify_pair(root, v, record, "bronze")
     silver = verify_pair(root, v, record, "silver", bronze) if stage == "gold" else None
     return record, bronze, silver
