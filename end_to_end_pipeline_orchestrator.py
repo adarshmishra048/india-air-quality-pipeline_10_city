@@ -3264,3 +3264,463 @@ def persist_final_execution_report(
         os.close(directory_descriptor)
 
     return path
+
+
+# ============================================================
+# OUTER END-TO-END ORCHESTRATION
+# ============================================================
+
+
+EXECUTION_MODE_STAGES = {
+    "dry_run": (),
+    "extraction_only": ("extraction",),
+    "extraction_and_ingestion": (
+        "extraction",
+        "supabase_ingestion",
+    ),
+    "end_to_end": (
+        "extraction",
+        "supabase_ingestion",
+        "databricks_handoff",
+        "databricks_submission",
+        "databricks_monitoring",
+    ),
+}
+
+
+def get_execution_stages(mode):
+    """Return the ordered stages permitted by an execution mode."""
+
+    validate_execution_mode(mode)
+
+    return EXECUTION_MODE_STAGES[mode]
+
+
+def validate_execution_approvals(
+    mode,
+    *,
+    expected_plan_sha256=None,
+    expected_request_sha256=None,
+    expected_report_sha256=None,
+):
+    """Validate independent approvals before execution."""
+
+    validate_execution_mode(mode)
+
+    approvals = {
+        "expected_plan_sha256": expected_plan_sha256,
+        "expected_request_sha256": expected_request_sha256,
+        "expected_report_sha256": expected_report_sha256,
+    }
+
+    required = {
+        "dry_run": frozenset(),
+        "extraction_only": frozenset(),
+        "extraction_and_ingestion": frozenset(
+            {
+                "expected_plan_sha256",
+            }
+        ),
+        "end_to_end": frozenset(
+            {
+                "expected_plan_sha256",
+                "expected_request_sha256",
+                "expected_report_sha256",
+            }
+        ),
+    }[mode]
+
+    for name, value in approvals.items():
+
+        if name in required:
+
+            require(
+                value is not None,
+                f"Missing required approval: {name}",
+            )
+
+            validate_sha256(value)
+
+        else:
+
+            require(
+                value is None,
+                f"Unexpected approval for execution mode: {name}",
+            )
+
+    return approvals
+
+
+# ============================================================
+# MAIN END-TO-END PIPELINE EXECUTION
+# ============================================================run_end_to_end_pipeline(
+
+
+def run_end_to_end_pipeline(
+    registry_dir,
+    extraction_date=None,
+    min_coverage=DEFAULT_MIN_COVERAGE,
+    *,
+    mode="dry_run",
+    authorize_openaq=False,
+    authorize_supabase=False,
+    authorize_databricks=False,
+    expected_plan_sha256=None,
+    expected_request_sha256=None,
+    expected_report_sha256=None,
+):
+    """Coordinate independently authorized pipeline stages."""
+
+    from pipeline_lock import acquire_pipeline_lock
+
+    # --------------------------------------------------------
+    # VALIDATE EXECUTION CONFIGURATION
+    # --------------------------------------------------------
+
+    mode = validate_execution_mode(mode)
+
+    extraction_date = resolve_extraction_date(extraction_date)
+
+    min_coverage = validate_coverage_threshold(min_coverage)
+
+    registry_dir = Path(registry_dir).resolve()
+
+    require(
+        registry_dir.is_dir(),
+        "Registry directory does not exist.",
+    )
+
+    required_stages = get_execution_stages(mode)
+
+    approvals = validate_execution_approvals(
+        mode,
+        expected_plan_sha256=expected_plan_sha256,
+        expected_request_sha256=expected_request_sha256,
+        expected_report_sha256=expected_report_sha256,
+    )
+
+    authorizations = {
+        "authorize_openaq": authorize_openaq,
+        "authorize_supabase": authorize_supabase,
+        "authorize_databricks": authorize_databricks,
+    }
+
+    validate_authorizations(
+        mode,
+        **authorizations,
+    )
+
+    # --------------------------------------------------------
+    # READ-ONLY DRY RUN
+    # --------------------------------------------------------
+
+    if mode == "dry_run":
+
+        return prepare_execution_plan(
+            registry_dir=registry_dir,
+            extraction_date=extraction_date,
+            min_coverage=min_coverage,
+        )
+
+    # --------------------------------------------------------
+    # EXCLUSIVE OUTER EXECUTION LOCK
+    # --------------------------------------------------------
+
+    with acquire_pipeline_lock(
+        lock_path=END_TO_END_LOCK_PATH,
+        extraction_date=extraction_date,
+    ):
+
+        started_at_utc = utc_now()
+
+        stage_results = {}
+
+        # Recheck authorization after acquiring the lock.
+        validate_authorizations(
+            mode,
+            **authorizations,
+        )
+
+        # ----------------------------------------------------
+        # DOWNSTREAM APPROVAL PREFLIGHT
+        # ----------------------------------------------------
+
+        if mode in {
+            "extraction_and_ingestion",
+            "end_to_end",
+        }:
+
+            candidate = prepare_execution_plan(
+                registry_dir=registry_dir,
+                extraction_date=extraction_date,
+                min_coverage=min_coverage,
+            )
+
+            require(
+                candidate["extraction_action"] == "REUSE_VALIDATED_EXTRACTION",
+                "Validated extraction is required before "
+                "downstream execution. Run extraction_only "
+                "and independently approve the ingestion plan.",
+            )
+
+            require(
+                candidate["ingestion_plan_sha256"] == expected_plan_sha256,
+                "Approved ingestion plan checksum mismatch.",
+            )
+
+            require(
+                candidate["supabase_status"] in {"NOT_REGISTERED", "COMPLETED"},
+                "Supabase execution requires manual review.",
+            )
+
+            require(
+                candidate["databricks_status"] in {"NOT_REGISTERED", "COMPLETED"},
+                "Databricks execution requires manual review.",
+            )
+
+            if mode == "end_to_end":
+
+                require(
+                    candidate["supabase_status"] == "COMPLETED",
+                    "Completed ingestion is required before "
+                    "end-to-end execution. Independently "
+                    "approve the report and job request.",
+                )
+
+        # ----------------------------------------------------
+        # GUARDED EXECUTION CONTEXT
+        # ----------------------------------------------------
+
+        execution_context = {
+            "stage_results": stage_results,
+            "extraction_date": extraction_date,
+            "started_at_utc": started_at_utc,
+            "execution_mode": mode,
+        }
+
+        # ----------------------------------------------------
+        # STAGE 1: EXTRACTION
+        # ----------------------------------------------------
+
+        execute_guarded_stage(
+            "extraction",
+            lambda: execute_extraction_stage(
+                registry_dir=registry_dir,
+                extraction_date=extraction_date,
+                min_coverage=min_coverage,
+                mode=mode,
+                **authorizations,
+            ),
+            **execution_context,
+        )
+
+        # ----------------------------------------------------
+        # STAGE 2: SUPABASE INGESTION
+        # ----------------------------------------------------
+
+        if "supabase_ingestion" in required_stages:
+
+            execute_guarded_stage(
+                "supabase_ingestion",
+                lambda: execute_ingestion_stage(
+                    stage_results["extraction"],
+                    expected_plan_sha256=(approvals["expected_plan_sha256"]),
+                    authorize_supabase=authorize_supabase,
+                ),
+                **execution_context,
+            )
+
+        # ----------------------------------------------------
+        # STAGE 3: DATABRICKS HANDOFF
+        # ----------------------------------------------------
+
+        if "databricks_handoff" in required_stages:
+
+            execute_guarded_stage(
+                "databricks_handoff",
+                lambda: prepare_databricks_stage(
+                    stage_results["supabase_ingestion"],
+                    expected_plan_sha256=(approvals["expected_plan_sha256"]),
+                    authorize_databricks=authorize_databricks,
+                ),
+                **execution_context,
+            )
+
+        # ----------------------------------------------------
+        # STAGE 4: DATABRICKS SUBMISSION
+        # ----------------------------------------------------
+
+        if "databricks_submission" in required_stages:
+
+            execute_guarded_stage(
+                "databricks_submission",
+                lambda: execute_databricks_submission_stage(
+                    stage_results["databricks_handoff"],
+                    **approvals,
+                    authorize_databricks=authorize_databricks,
+                ),
+                **execution_context,
+            )
+
+        # ----------------------------------------------------
+        # STAGE 5: DATABRICKS MONITORING
+        # ----------------------------------------------------
+
+        if "databricks_monitoring" in required_stages:
+
+            execute_guarded_stage(
+                "databricks_monitoring",
+                lambda: execute_databricks_monitoring_stage(
+                    stage_results["databricks_submission"],
+                    **approvals,
+                    authorize_databricks=authorize_databricks,
+                ),
+                **execution_context,
+            )
+
+        # ----------------------------------------------------
+        # FINAL EXECUTION REPORT
+        # ----------------------------------------------------
+
+        completed_at_utc = utc_now()
+
+        report = build_final_execution_report(
+            extraction_date=extraction_date,
+            started_at_utc=started_at_utc,
+            completed_at_utc=completed_at_utc,
+            stage_results=stage_results,
+            execution_mode=mode,
+        )
+
+        report_path = persist_final_execution_report(report)
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "execution_mode": mode,
+            "status": report["status"],
+            "date_utc": extraction_date,
+            "date_scope": build_date_scope(extraction_date),
+            "execution_id": report["execution_id"],
+            "report_path": str(report_path),
+            "report": report,
+            "automatic_retry_enabled": False,
+            "automatic_resume_enabled": False,
+            "production_enabled": False,
+        }
+
+
+# ============================================================
+# GUARDED STAGE EXECUTION AND FAILURE REPORTING
+# ============================================================
+
+
+def persist_interrupted_execution_report(
+    *,
+    extraction_date,
+    started_at_utc,
+    stage_results,
+    execution_mode,
+    failure_stage,
+    failure_code,
+):
+    """Persist known execution evidence without inventing usage."""
+
+    report = build_final_execution_report(
+        extraction_date=extraction_date,
+        started_at_utc=started_at_utc,
+        completed_at_utc=utc_now(),
+        stage_results=stage_results,
+        execution_mode=execution_mode,
+        failure_stage=failure_stage,
+        failure_code=failure_code,
+    )
+
+    return persist_final_execution_report(report)
+
+
+def execute_guarded_stage(
+    stage_name,
+    operation,
+    *,
+    stage_results,
+    extraction_date,
+    started_at_utc,
+    execution_mode,
+):
+    """Execute one stage and preserve evidence on interruption."""
+
+    required_stages = get_execution_stages(execution_mode)
+
+    completed_stages = tuple(stage_results)
+
+    require(
+        len(completed_stages) < len(required_stages),
+        "No remaining execution stages.",
+    )
+
+    require(
+        completed_stages == required_stages[: len(completed_stages)],
+        "Invalid completed stage sequence.",
+    )
+
+    require(
+        stage_name == required_stages[len(completed_stages)],
+        "Unexpected execution stage.",
+    )
+
+    require(
+        callable(operation),
+        "Stage operation must be callable.",
+    )
+
+    try:
+
+        result = operation()
+
+    except BaseException as error:
+
+        if isinstance(
+            error,
+            (KeyboardInterrupt, SystemExit),
+        ):
+
+            failure_code = "EXECUTION_INTERRUPTED"
+
+        else:
+
+            failure_code = "EXECUTION_UNCERTAIN"
+
+        try:
+
+            report_path = persist_interrupted_execution_report(
+                extraction_date=extraction_date,
+                started_at_utc=started_at_utc,
+                stage_results=stage_results,
+                execution_mode=execution_mode,
+                failure_stage=stage_name,
+                failure_code=failure_code,
+            )
+
+        except Exception:
+
+            # Preserve the original execution exception.
+            # Never retry report persistence automatically.
+            error.add_note(
+                "Automatic failure report persistence failed. "
+                "Manual review is required. Do not retry "
+                "or resume automatically."
+            )
+
+        else:
+
+            error.add_note(f"Execution report: {report_path}")
+
+            error.add_note(
+                "Manual review is required. " "Automatic retry and resume are disabled."
+            )
+
+        raise
+
+    stage_results[stage_name] = result
+
+    return result

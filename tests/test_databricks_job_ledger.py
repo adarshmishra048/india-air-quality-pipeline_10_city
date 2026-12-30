@@ -917,3 +917,291 @@ def test_complete_offline_lifecycle(
 
     for guard in prohibit_external_operations:
         guard.assert_not_called()
+
+
+# ============================================================
+# REAL SQLITE TERMINAL OWNERSHIP INTEGRATION
+# ============================================================
+
+
+@pytest.mark.parametrize(
+    "terminal_status,transition",
+    [
+        ("COMPLETED", "complete"),
+        ("FAILED", "fail"),
+    ],
+)
+def test_terminal_ownership_persisted_in_real_ledger(
+    submitted,
+    terminal_status,
+    transition,
+):
+    """Terminal transitions must preserve execution ownership."""
+
+    ledger, evidence = submitted
+
+    scope = evidence["date_scope"]
+
+    original_owner = ledger.owner
+    original_scope = ledger.scope
+    original_pid = ledger.pid
+
+    assert original_owner is not None
+    assert original_scope == scope
+    assert original_pid is not None
+
+    ledger.reserve_monitor(
+        RUN_ID,
+        authorized=True,
+    )
+
+    pending = ledger.snapshot()["jobs"][scope]
+
+    assert pending["status"] == "MONITORING"
+    assert pending["monitor_pending"] is True
+    assert pending["owner"] == original_owner
+
+    usage_before = daily_usage(ledger)
+
+    getattr(ledger, transition)(
+        RUN_ID,
+        authorized=True,
+    )
+
+    terminal = ledger.snapshot()["jobs"][scope]
+
+    # In-memory ownership remains available.
+    assert ledger.owner == original_owner
+    assert ledger.scope == original_scope
+    assert ledger.pid == original_pid
+
+    # Persistent execution identity remains unchanged.
+    assert terminal["owner"] == original_owner
+    assert terminal["scope"] == scope
+    assert terminal["run_id"] == RUN_ID
+
+    # Terminal state and reservation accounting.
+    assert terminal["status"] == terminal_status
+    assert terminal["submission_attempts"] == 1
+    assert terminal["monitor_attempts"] == 1
+    assert terminal["cancel_attempts"] == 0
+
+    assert terminal["monitor_pending"] is False
+    assert terminal["cancel_pending"] is False
+
+    # Completion does not consume additional budget.
+    assert daily_usage(ledger) == usage_before
+
+    # All approved checksums remain bound to the execution.
+    for field in (
+        "plan_sha256",
+        "request_sha256",
+        "report_sha256",
+    ):
+        assert terminal[field] == evidence[field]
+
+    # Reopen the actual SQLite database.
+    reopened = j.DatabricksJobLedger(ledger.path)
+
+    persisted = reopened.snapshot()["jobs"][scope]
+
+    assert persisted == terminal
+
+    # Reading persistent ownership does not grant ownership
+    # to a newly constructed ledger instance.
+    assert reopened.owner is None
+    assert reopened.scope is None
+    assert reopened.pid is None
+
+    with pytest.raises(j.JobLedgerError):
+        reopened._require_owner()
+
+
+@pytest.mark.parametrize(
+    "terminal_status,transition",
+    [
+        ("COMPLETED", "complete"),
+        ("FAILED", "fail"),
+    ],
+)
+def test_retained_owner_cannot_modify_terminal_execution(
+    submitted,
+    terminal_status,
+    transition,
+):
+    """Retained ownership must not permit terminal mutation."""
+
+    ledger, evidence = submitted
+
+    scope = evidence["date_scope"]
+
+    ledger.reserve_monitor(
+        RUN_ID,
+        authorized=True,
+    )
+
+    getattr(ledger, transition)(
+        RUN_ID,
+        authorized=True,
+    )
+
+    before = ledger.snapshot()
+
+    assert before["jobs"][scope]["status"] == terminal_status
+
+    operations = (
+        lambda: ledger.reserve_monitor(
+            RUN_ID,
+            authorized=True,
+        ),
+        lambda: ledger.reserve_cancel(
+            RUN_ID,
+            authorized=True,
+        ),
+        lambda: ledger.complete(
+            RUN_ID,
+            authorized=True,
+        ),
+        lambda: ledger.fail(
+            RUN_ID,
+            authorized=True,
+        ),
+        lambda: ledger.mark_uncertain(
+            run_id=RUN_ID,
+            authorized=True,
+        ),
+    )
+
+    for operation in operations:
+
+        with pytest.raises(j.JobLedgerError):
+            operation()
+
+        # Failed transitions must not alter persistent state
+        # or consume additional budget.
+        assert ledger.snapshot() == before
+
+
+def test_uncertain_execution_retains_real_ledger_ownership(
+    submitted,
+):
+    """Uncertainty must preserve ownership and pending evidence."""
+
+    ledger, evidence = submitted
+
+    scope = evidence["date_scope"]
+    original_owner = ledger.owner
+    original_pid = ledger.pid
+
+    ledger.reserve_monitor(
+        RUN_ID,
+        authorized=True,
+    )
+
+    before = ledger.snapshot()
+    usage_before = before["usage"]
+
+    ledger.mark_uncertain(
+        run_id=RUN_ID,
+        authorized=True,
+    )
+
+    after = ledger.snapshot()
+    current = after["jobs"][scope]
+
+    assert current["status"] == "UNCERTAIN"
+
+    assert ledger.owner == original_owner
+    assert ledger.scope == scope
+    assert ledger.pid == original_pid
+
+    assert current["owner"] == original_owner
+    assert current["run_id"] == RUN_ID
+
+    # The unresolved monitoring reservation must survive.
+    assert current["monitor_pending"] is True
+    assert current["cancel_pending"] is False
+
+    assert current["submission_attempts"] == 1
+    assert current["monitor_attempts"] == 1
+    assert current["cancel_attempts"] == 0
+
+    # No automatic budget refund.
+    assert after["usage"] == usage_before
+
+    reopened = j.DatabricksJobLedger(ledger.path)
+
+    assert reopened.snapshot() == after
+    assert reopened.owner is None
+
+    # Neither the original owner nor a new instance may
+    # automatically resume the uncertain execution.
+    for instance in (ledger, reopened):
+
+        with pytest.raises(j.JobLedgerError):
+            instance.reserve_monitor(
+                RUN_ID,
+                authorized=True,
+            )
+
+        assert instance.snapshot() == after
+
+
+@pytest.mark.parametrize(
+    "terminal_status,transition",
+    [
+        ("COMPLETED", "complete"),
+        ("FAILED", "fail"),
+        ("UNCERTAIN", "mark_uncertain"),
+    ],
+)
+def test_terminal_execution_cannot_be_submitted_again(
+    submitted,
+    terminal_status,
+    transition,
+):
+    """A terminal date scope cannot receive another submission."""
+
+    ledger, evidence = submitted
+
+    scope = evidence["date_scope"]
+
+    ledger.reserve_monitor(
+        RUN_ID,
+        authorized=True,
+    )
+
+    if terminal_status == "UNCERTAIN":
+
+        ledger.mark_uncertain(
+            run_id=RUN_ID,
+            authorized=True,
+        )
+
+    else:
+
+        getattr(ledger, transition)(
+            RUN_ID,
+            authorized=True,
+        )
+
+    before = ledger.snapshot()
+
+    assert before["jobs"][scope]["status"] == terminal_status
+
+    reopened = j.DatabricksJobLedger(ledger.path)
+
+    with pytest.raises(j.JobLedgerError):
+        reopened.register(
+            evidence,
+            authorized=True,
+        )
+
+    with pytest.raises(j.JobLedgerError):
+        reopened.reserve_submission(
+            scope,
+            expected_request_sha256=evidence["request_sha256"],
+            authorized=True,
+        )
+
+    assert reopened.snapshot() == before
