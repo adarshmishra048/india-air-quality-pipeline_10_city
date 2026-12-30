@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import unittest
 
 from contextlib import redirect_stdout
@@ -29,6 +30,15 @@ class DailyPipelineTests(unittest.TestCase):
         )
         network.start()
         self.addCleanup(network.stop)
+
+        # Supply an isolated synthetic credential for offline tests.
+        # Restore the original environment after each test.
+        credential = patch.dict(
+            os.environ,
+            {"OPENAQ_API_KEY": "synthetic-offline-test"},
+        )
+        credential.start()
+        self.addCleanup(credential.stop)
         self.temp_dir = TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
 
