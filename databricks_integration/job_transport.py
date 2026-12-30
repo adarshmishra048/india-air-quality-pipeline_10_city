@@ -171,7 +171,6 @@ def build_command(request):
         str(CLI_PATH),
         "jobs",
         "run-now",
-        str(h.JOB_ID),
         "--json",
         payload.decode("utf-8"),
         "--no-wait",
@@ -283,24 +282,23 @@ def validate_command(command):
     # Preserve the existing submission validation.
 
     require(
-        len(command) == 11,
+        len(command) == 10,
         "Invalid Databricks command structure.",
     )
 
     require(
-        command[:5]
+        command[:4]
         == (
             str(CLI_PATH),
             "jobs",
             "run-now",
-            str(h.JOB_ID),
             "--json",
         ),
         "Unexpected Databricks command.",
     )
 
     require(
-        command[6:]
+        command[5:]
         == (
             "--no-wait",
             "--profile",
@@ -312,15 +310,21 @@ def validate_command(command):
     )
 
     require(
-        isinstance(command[5], str)
-        and 0 < len(command[5].encode("utf-8")) <= h.MAX_REQUEST_BYTES,
+        isinstance(command[4], str)
+        and 0 < len(command[4].encode("utf-8")) <= h.MAX_REQUEST_BYTES,
         "Invalid Databricks request payload.",
     )
 
-    request = p.parse_json(
-        command[5].encode("utf-8"),
-        "Databricks CLI request",
-    )
+    try:
+        request = p.parse_json(
+            command[4].encode("utf-8"),
+            "Databricks CLI request",
+        )
+
+    except Exception:
+        raise JobTransportError(
+            "Invalid Databricks request JSON."
+        ) from None
 
     require(
         build_command(request) == command,

@@ -374,17 +374,18 @@ def test_deterministic_command(evidence):
 
     assert first == second
 
-    assert first[:5] == (
+    assert len(first) == 10
+
+    assert first[:4] == (
         str(t.CLI_PATH),
         "jobs",
         "run-now",
-        str(h.JOB_ID),
         "--json",
     )
 
-    assert first[5] == (p.canonical(request).decode("utf-8"))
+    assert first[4] == p.canonical(request).decode("utf-8")
 
-    assert first[6:] == (
+    assert first[5:] == (
         "--no-wait",
         "--profile",
         h.AUTH_PROFILE,
@@ -405,13 +406,13 @@ def test_valid_command(evidence):
         (0, "/bin/bash"),
         (1, "clusters"),
         (2, "delete"),
-        (3, "123"),
-        (4, "--unexpected"),
-        (6, "--wait"),
-        (7, "--debug"),
-        (8, "DEFAULT"),
-        (9, "--log-file"),
-        (10, "text"),
+        (3, "--unexpected"),
+        (4, "invalid-json"),
+        (5, "--wait"),
+        (6, "--debug"),
+        (7, "DEFAULT"),
+        (8, "--log-file"),
+        (9, "text"),
     ],
 )
 def test_modified_command_rejected(
@@ -444,7 +445,7 @@ def test_missing_command_argument_rejected(evidence):
 def test_noncanonical_command_payload_rejected(evidence):
     command = list(t.build_command(evidence["request"]))
 
-    command[5] += " "
+    command[4] += " "
 
     with pytest.raises(
         t.JobTransportError,
@@ -456,10 +457,89 @@ def test_noncanonical_command_payload_rejected(evidence):
 def test_oversized_command_payload_rejected(evidence):
     command = list(t.build_command(evidence["request"]))
 
-    command[5] = "x" * (h.MAX_REQUEST_BYTES + 1)
+    command[4] = "x" * (h.MAX_REQUEST_BYTES + 1)
 
-    with pytest.raises(t.JobTransportError):
+    with pytest.raises(
+        t.JobTransportError,
+        match="Invalid Databricks request payload",
+    ):
         t.validate_command(tuple(command))
+
+
+def test_positional_job_id_with_json_rejected(evidence):
+    """The installed CLI rejects positional arguments with --json."""
+
+    command = t.build_command(evidence["request"])
+
+    incompatible = (
+        command[:3]
+        + (str(h.JOB_ID),)
+        + command[3:]
+    )
+
+    with pytest.raises(
+        t.JobTransportError,
+        match="Invalid Databricks command structure",
+    ):
+        t.validate_command(incompatible)
+
+
+def test_json_only_submission_preserves_request(evidence):
+    request = evidence["request"]
+    command = t.build_command(request)
+
+    assert len(command) == 10
+    assert command[3] == "--json"
+    assert str(h.JOB_ID) not in command
+
+    decoded = p.parse_json(
+        command[4].encode("utf-8"),
+        "Regression request",
+    )
+
+    assert decoded == request
+    assert decoded["job_id"] == h.JOB_ID
+
+    assert decoded["idempotency_token"] == (
+        request["idempotency_token"]
+    )
+
+    assert decoded["job_parameters"] == (
+        request["job_parameters"]
+    )
+
+    assert p.sha256(p.canonical(decoded)) == (
+        p.sha256(p.canonical(request))
+    )
+
+    assert t.validate_command(command) == command
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "invalid-json",
+        "{",
+        '{"job_id":',
+        '{"job_id":1,"job_id":2}',
+        '{"value":NaN}',
+    ],
+)
+def test_malformed_command_json_is_sanitized(
+    evidence,
+    payload,
+):
+    command = list(t.build_command(evidence["request"]))
+
+    command[4] = payload
+
+    with pytest.raises(
+        t.JobTransportError,
+        match="Invalid Databricks request JSON",
+    ) as captured:
+        t.validate_command(tuple(command))
+
+    assert payload not in str(captured.value)
 
 
 def test_invalid_request_rejected(evidence):
