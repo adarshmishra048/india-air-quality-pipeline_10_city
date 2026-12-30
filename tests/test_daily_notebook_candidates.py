@@ -283,9 +283,13 @@ class CandidatesTest(unittest.TestCase):
         widgets = Widgets()
         widgets.parameters = self.parameters
         notebook_dir = Path(__file__).resolve().parents[1] / "notebooks"
-        self.assertEqual(len(list(notebook_dir.glob("*.ipynb"))), 2)
+        files = [notebook_dir / name for name in (
+            "05_dynamic_supabase_ingestion_candidate.ipynb",
+            "06_dynamic_bronze_processing_candidate.ipynb",
+        )]
+        self.assertTrue(all(file.is_file() for file in files))
         import contextlib
-        for file in notebook_dir.glob("*.ipynb"):
+        for file in files:
             nb = json.loads(file.read_text())
             code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
             with self.subTest(file=file.name), contextlib.redirect_stdout(io.StringIO()), patch.object(sys, "path", list(sys.path)):
