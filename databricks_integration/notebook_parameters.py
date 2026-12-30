@@ -650,6 +650,13 @@ def validate_resource_budget(plan):
         "Original byte ceiling exceeded.",
     )
 
+    # Reserve the overflow probe for each bounded decompression.
+    decompressed_read_bytes = original_bytes + object_count
+    require(
+        decompressed_read_bytes <= MAX_RAW_TOTAL,
+        "Notebook decompression read ceiling exceeded.",
+    )
+
     # Notebook downloads are a separate operation.
     # They must not be confused with local verification
     # downloads that already occurred during ingestion.
@@ -681,7 +688,7 @@ def validate_resource_budget(plan):
             "max_download_attempts": object_count,
             "max_cloud_requests": object_count,
             "max_download_read_bytes": (download_read_bytes),
-            "max_decompressed_bytes": original_bytes,
+            "max_decompressed_bytes": decompressed_read_bytes,
             "max_upload_attempts": 0,
             "max_delete_attempts": 0,
         },

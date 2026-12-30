@@ -811,7 +811,7 @@ def test_notebook_budget_is_separate(plan):
 
     assert notebook["max_download_read_bytes"] == 20010
 
-    assert notebook["max_decompressed_bytes"] == 500000
+    assert notebook["max_decompressed_bytes"] == 500010
 
     assert result["combined_supabase_request_allowance"] == 30
 
@@ -846,6 +846,7 @@ def test_dynamic_measurement_counts(plan, count):
         (1000, 100),
         (25000, 1500),
         (50000, 2000),
+        (99999, 10000),
         (100000, 10000),
     ],
 )
@@ -871,9 +872,24 @@ def test_dynamic_byte_budgets(
 
     assert validate_plan(plan) == plan
 
+    if raw_size * 10 + 10 > 1000000:
+
+        with pytest.raises(
+            n.NotebookParameterError,
+            match="Notebook decompression read ceiling exceeded",
+        ):
+            n.validate_daily_notebook_request(make_parameters(plan))
+
+        return
+
     result = n.validate_daily_notebook_request(make_parameters(plan))
 
     assert result["inventory"]["total_original_bytes"] == raw_size * 10
+
+    assert (
+        result["budget"]["notebook_download_budget"]["max_decompressed_bytes"]
+        == raw_size * 10 + 10
+    )
 
     assert (
         result["budget"]["notebook_download_budget"]["max_download_read_bytes"]

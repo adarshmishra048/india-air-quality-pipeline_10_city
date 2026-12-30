@@ -56,7 +56,7 @@ def test_reservation_contract(reservation):
         "batches": 1,
         "download_attempts": 10,
         "read_bytes": 20010,
-        "decompressed_bytes": 500000,
+        "decompressed_bytes": 500010,
     }
 
     assert reservation["expected_objects"] == 10
