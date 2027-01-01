@@ -235,6 +235,7 @@ def cancel_daily_job(
     # Recheck authorization before consuming budget.
     t.authorize(authorized)
 
+    t.validate_executable()
     ledger.reserve_cancel(
         run_id,
         authorized=True,

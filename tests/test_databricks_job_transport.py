@@ -301,64 +301,27 @@ def test_missing_home_rejected(monkeypatch):
 # ============================================================
 
 
-def test_relative_executable_rejected(monkeypatch):
-    monkeypatch.setattr(
-        t,
-        "CLI_PATH",
-        t.Path("databricks"),
-    )
-
-    with pytest.raises(
-        t.JobTransportError,
-        match="absolute",
-    ):
+def test_http_preflight_disabled():
+    with pytest.raises(t.JobTransportError, match="disabled"):
         t.validate_executable()
 
 
-def test_missing_executable_rejected(
-    tmp_path,
-    monkeypatch,
-):
-    monkeypatch.setattr(
-        t,
-        "CLI_PATH",
-        tmp_path / "missing",
-    )
-
-    with pytest.raises(
-        t.JobTransportError,
-        match="unavailable",
-    ):
+def test_http_preflight_requires_session(monkeypatch):
+    from databricks_integration import job_http_transport as http
+    monkeypatch.setattr(http, "LIVE_HTTP_TRANSPORT_READY", True)
+    monkeypatch.setattr(http, "LIVE_OAUTH_SESSION_READY", True)
+    with pytest.raises(t.JobTransportError, match="Explicit OAuth session"):
         t.validate_executable()
 
 
-def test_nonexecutable_file_rejected(
-    tmp_path,
-    monkeypatch,
-):
-    executable = tmp_path / "offline-cli"
-
-    executable.write_text("offline")
-    executable.chmod(0o600)
-
-    monkeypatch.setattr(t, "CLI_PATH", executable)
-
-    with pytest.raises(t.JobTransportError):
-        t.validate_executable()
-
-
-def test_executable_file_accepted(
-    tmp_path,
-    monkeypatch,
-):
-    executable = tmp_path / "offline-cli"
-
-    executable.write_text("offline")
-    executable.chmod(0o700)
-
-    monkeypatch.setattr(t, "CLI_PATH", executable)
-
-    assert t.validate_executable() == str(executable)
+def test_http_preflight_needs_no_executable(tmp_path, monkeypatch):
+    from databricks_integration import job_http_transport as http
+    from tests.test_batch5_databricks_http import session
+    monkeypatch.setattr(http, "LIVE_HTTP_TRANSPORT_READY", True)
+    monkeypatch.setattr(http, "LIVE_OAUTH_SESSION_READY", True)
+    monkeypatch.setattr(t, "CLI_PATH", tmp_path / "missing")
+    with session():
+        assert t.validate_executable() == str(t.CLI_PATH)
 
 
 # ============================================================

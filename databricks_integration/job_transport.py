@@ -13,6 +13,7 @@ from pathlib import Path
 
 from databricks_integration import daily_handoff as h
 from databricks_integration import job_ledger as j
+from databricks_integration import job_http_transport as http_transport
 from supabase_integration import daily_ingestion as p
 from notifications.pipeline_control import require_pipeline_unpaused
 
@@ -141,18 +142,15 @@ def build_environment():
 
 
 def validate_executable():
-    """Require the expected local Databricks executable."""
+    """Compatibility name for the non-network HTTPS/OAuth preflight.
 
-    require(
-        CLI_PATH.is_absolute(),
-        "Databricks executable path must be absolute.",
-    )
-
-    require(
-        CLI_PATH.is_file() and os.access(CLI_PATH, os.X_OK),
-        "Databricks executable is unavailable.",
-    )
-
+    The CLI command tuple is retained as a validated descriptor only.
+    No CLI executable is required for a Jobs API operation.
+    """
+    try:
+        http_transport.require_session()
+    except http_transport.HTTPTransportError as error:
+        raise JobTransportError(str(error)) from None
     return str(CLI_PATH)
 
 
@@ -362,152 +360,25 @@ def terminate_process(process):
         pass
 
 
-def execute_cli(
-    command,
-    *,
-    authorized=False,
-):
-    """Execute one bounded CLI invocation without shell access."""
-
+def execute_cli(command, *, authorized=False):
+    """Compatibility name: execute one strict HTTPS Jobs API request, not a CLI."""
     authorize(authorized)
-
     command = validate_command(command)
-
-    # Block new submissions without disabling monitoring or cancellation.
-    if command[2] == "run-now":
+    operation = command[2]
+    if operation == "run-now":
         require_pipeline_unpaused()
+        arguments = {"payload": command[4].encode("utf-8")}
+    else:
+        arguments = {"run_id": int(command[3])}
 
-    validate_executable()
-
-    environment = build_environment()
-
-    stdout = bytearray()
-    stderr = bytearray()
-
-    deadline = time.monotonic() + SUBPROCESS_TIMEOUT_SECONDS
-
-    process = None
-    completed = False
-
+    # Recheck approval immediately before entering the HTTP transport.
+    authorize(authorized)
+    if operation == "run-now":
+        require_pipeline_unpaused()
     try:
-        # Recheck authorization immediately before execution.
-        authorize(authorized)
-
-        if command[2] == "run-now":
-            require_pipeline_unpaused()
-
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            env=environment,
-            cwd="/",
-            close_fds=True,
-            start_new_session=True,
-        )
-
-        with selectors.DefaultSelector() as selector:
-            selector.register(
-                process.stdout,
-                selectors.EVENT_READ,
-                (stdout, MAX_STDOUT_BYTES),
-            )
-
-            selector.register(
-                process.stderr,
-                selectors.EVENT_READ,
-                (stderr, MAX_STDERR_BYTES),
-            )
-
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-
-                require(
-                    remaining > 0,
-                    "Databricks CLI execution timed out.",
-                )
-
-                events = selector.select(timeout=remaining)
-
-                require(
-                    bool(events),
-                    "Databricks CLI execution timed out.",
-                )
-
-                for key, _ in events:
-                    buffer, maximum = key.data
-
-                    read_size = min(
-                        READ_CHUNK_BYTES,
-                        maximum - len(buffer) + 1,
-                    )
-
-                    chunk = os.read(
-                        key.fd,
-                        read_size,
-                    )
-
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-
-                        continue
-
-                    require(
-                        len(buffer) + len(chunk) <= maximum,
-                        "Databricks CLI output limit exceeded.",
-                    )
-
-                    buffer.extend(chunk)
-
-        remaining = deadline - time.monotonic()
-
-        require(
-            remaining > 0,
-            "Databricks CLI execution timed out.",
-        )
-
-        return_code = process.wait(timeout=remaining)
-
-        require(
-            return_code == 0,
-            "Databricks CLI returned an unsuccessful exit status.",
-        )
-
-        require(
-            bool(stdout) or command[2] == "cancel-run",
-            "Databricks CLI returned an empty response.",
-        )
-
-        completed = True
-
-        # Never expose raw stderr.
-        return bytes(stdout)
-
-    except JobTransportError:
-        raise
-
-    except subprocess.TimeoutExpired:
-        raise JobTransportError("Databricks CLI execution timed out.") from None
-
-    except (OSError, ValueError):
-        raise JobTransportError("Databricks CLI execution failed.") from None
-
-    finally:
-        if process is not None:
-            if not completed:
-                terminate_process(process)
-
-            for stream in (
-                process.stdout,
-                process.stderr,
-            ):
-                if stream is not None:
-                    stream.close()
-
-        stdout.clear()
-        stderr.clear()
+        return http_transport.request_once(operation, authorized=authorized, **arguments)
+    except http_transport.HTTPTransportError as error:
+        raise JobTransportError(str(error)) from None
 
 
 # ============================================================

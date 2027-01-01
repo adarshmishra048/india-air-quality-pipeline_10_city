@@ -389,6 +389,7 @@ def monitor_daily_job(
 
             t.authorize(authorized)
 
+            t.validate_executable()
             ledger.reserve_monitor(
                 run_id,
                 authorized=True,
