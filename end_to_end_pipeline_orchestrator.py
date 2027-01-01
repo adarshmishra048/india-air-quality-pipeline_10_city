@@ -24,6 +24,7 @@ from databricks_integration import job_transport
 from databricks_integration import job_ledger
 
 from databricks_integration import job_monitor
+from notifications.pipeline_control import require_pipeline_unpaused
 
 # ============================================================
 # CONFIGURATION
@@ -693,6 +694,9 @@ def execute_extraction_stage(
         authorize_databricks=authorize_databricks,
     )
 
+    # Persistent pipeline pause protection.
+    require_pipeline_unpaused()
+
     extraction_date = resolve_extraction_date(extraction_date)
 
     min_coverage = validate_coverage_threshold(min_coverage)
@@ -956,6 +960,9 @@ def execute_ingestion_stage(
         authorize_supabase is True,
         "Supabase ingestion authorization required.",
     )
+
+    # Persistent pipeline pause protection.
+    require_pipeline_unpaused()
 
     daily_transport.authorize(authorize_supabase)
 
@@ -1456,6 +1463,9 @@ def execute_databricks_submission_stage(
     )
 
     daily_handoff.authorize(authorize_databricks)
+
+    # Persistent pipeline pause protection.
+    require_pipeline_unpaused()
 
     plan_checksum = validate_sha256(expected_plan_sha256)
 
@@ -3368,10 +3378,12 @@ def run_end_to_end_pipeline(
     expected_plan_sha256=None,
     expected_request_sha256=None,
     expected_report_sha256=None,
+    authorize_telegram=False,
 ):
     """Coordinate independently authorized pipeline stages."""
 
     from pipeline_lock import acquire_pipeline_lock
+    from notifications import lifecycle
 
     # --------------------------------------------------------
     # VALIDATE EXECUTION CONFIGURATION
@@ -3430,6 +3442,9 @@ def run_end_to_end_pipeline(
         lock_path=END_TO_END_LOCK_PATH,
         extraction_date=extraction_date,
     ):
+
+        # Persistent pipeline pause protection.
+        require_pipeline_unpaused()
 
         started_at_utc = utc_now()
 
@@ -3491,11 +3506,17 @@ def run_end_to_end_pipeline(
         # GUARDED EXECUTION CONTEXT
         # ----------------------------------------------------
 
+        lifecycle.safe_notify(
+            lifecycle.notify_pipeline_started,
+            authorized=authorize_telegram,
+        )
+
         execution_context = {
             "stage_results": stage_results,
             "extraction_date": extraction_date,
             "started_at_utc": started_at_utc,
             "execution_mode": mode,
+            "authorize_telegram": authorize_telegram,
         }
 
         # ----------------------------------------------------
@@ -3594,6 +3615,12 @@ def run_end_to_end_pipeline(
 
         report_path = persist_final_execution_report(report)
 
+        lifecycle.safe_notify(
+            lifecycle.notify_final_report,
+            report,
+            authorized=authorize_telegram,
+        )
+
         return {
             "schema_version": SCHEMA_VERSION,
             "execution_mode": mode,
@@ -3646,8 +3673,11 @@ def execute_guarded_stage(
     extraction_date,
     started_at_utc,
     execution_mode,
+    authorize_telegram=False,
 ):
     """Execute one stage and preserve evidence on interruption."""
+
+    from notifications import lifecycle
 
     required_stages = get_execution_stages(execution_mode)
 
@@ -3671,6 +3701,12 @@ def execute_guarded_stage(
     require(
         callable(operation),
         "Stage operation must be callable.",
+    )
+
+    lifecycle.safe_notify(
+        lifecycle.notify_stage_started,
+        stage_name,
+        authorized=authorize_telegram,
     )
 
     try:
@@ -3719,8 +3755,22 @@ def execute_guarded_stage(
                 "Manual review is required. " "Automatic retry and resume are disabled."
             )
 
+        lifecycle.safe_notify(
+            lifecycle.notify_stage_exception,
+            stage_name,
+            failure_code,
+            authorized=authorize_telegram,
+        )
+
         raise
 
     stage_results[stage_name] = result
+
+    lifecycle.safe_notify(
+        lifecycle.notify_stage_result,
+        stage_name,
+        result,
+        authorized=authorize_telegram,
+    )
 
     return result

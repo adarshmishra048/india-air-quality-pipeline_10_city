@@ -1,12 +1,16 @@
 """Budget-protected HTTP sessions for OpenAQ."""
 
+import logging
 import os
 import re
+
 from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+from notifications import openaq_quota_collector as oqc
 
 from openaq_request_budget import (
     OpenAQRequestBudget,
@@ -14,6 +18,8 @@ from openaq_request_budget import (
     METADATA_STAGE,
     MEASUREMENT_STAGE,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 class UnsafeOpenAQRequest(RequestBudgetError):
@@ -77,7 +83,30 @@ class BudgetedOpenAQAdapter(HTTPAdapter):
         # Failed attempts are deliberately not refunded.
         self._budget.reserve(self._stage)
 
-        return super().send(request, **kwargs)
+        # Perform the original HTTP attempt.
+        response = super().send(request, **kwargs)
+
+        # Collect quota evidence passively when enabled.
+        # No additional HTTP requests are performed.
+        if oqc.LIVE_OPENAQ_QUOTA_COLLECTION_READY is True:
+
+            try:
+
+                observation = oqc.record_response_quota(
+                    response,
+                    authorized=True,
+                )
+
+                response.openaq_quota_observation = observation
+
+            except Exception:
+
+                # Monitoring failures must not trigger
+                # duplicate extraction requests.
+                # Do not log credentials or response contents.
+                LOGGER.warning("OpenAQ quota evidence collection failed.")
+
+        return response
 
 
 class BudgetedOpenAQSession(requests.Session):
@@ -111,6 +140,7 @@ class BudgetedOpenAQSession(requests.Session):
         response = super().send(request, **kwargs)
 
         if 300 <= response.status_code < 400:
+
             response.close()
 
             raise UnsafeOpenAQRequest("HTTP redirects are not permitted.")

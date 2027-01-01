@@ -29,6 +29,8 @@ from pipeline_recovery import (
     EXTRACTION_DIR,
 )
 
+from notifications.pipeline_control import require_pipeline_unpaused
+
 # ============================================================
 # CONFIGURATION
 # ============================================================
@@ -632,6 +634,10 @@ def _run_daily_pipeline(
     extraction_dir=EXTRACTION_DIR,
     lock_path=DEFAULT_LOCK_PATH,
 ):
+    # Persistent pipeline pause protection.
+    if execute:
+        require_pipeline_unpaused()
+
     registry_dir = Path(registry_dir)
 
     extraction_date = resolve_extraction_date(extraction_date)
@@ -675,10 +681,14 @@ def _run_daily_pipeline(
             (extraction_dir, meta / "extraction_manifests"),
             (lock_path, meta / "pipeline_locks/daily_pipeline.lock"),
         ):
-            require(Path(actual).absolute() == expected and
-                    not any(p.is_symlink() for p in (expected, *expected.parents)),
-                    "Recovery receipt requires canonical execution paths.")
-        print(f"Explicitly reconciled failed runs: {recovery_report['reconciled_count']}")
+            require(
+                Path(actual).absolute() == expected
+                and not any(p.is_symlink() for p in (expected, *expected.parents)),
+                "Recovery receipt requires canonical execution paths.",
+            )
+        print(
+            f"Explicitly reconciled failed runs: {recovery_report['reconciled_count']}"
+        )
 
     print("Successful previous manifests: " f"{recovery_report['successful_count']}")
 

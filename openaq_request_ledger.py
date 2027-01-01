@@ -89,18 +89,21 @@ class OpenAQRequestLedger:
             raise RequestLedgerError("Ledger initialization failed.") from error
         return cls(path, authorized=False)
 
-    def _connect(self):
+    def _connect(self, *, write=True):
         if self._path.is_symlink() or not self._path.is_file():
             raise RequestLedgerError("Persistent request ledger is missing or invalid.")
         connection = None
         try:
             connection = sqlite3.connect(
-                f"{self._path.as_uri()}?mode=rw",
+                f"{self._path.as_uri()}?mode={'rw' if write else 'ro'}",
                 uri=True,
                 timeout=SQLITE_TIMEOUT_SECONDS,
                 isolation_level=None,
             )
-            connection.execute("PRAGMA synchronous = FULL")
+            if write:
+                connection.execute("PRAGMA synchronous = FULL")
+            else:
+                connection.execute("PRAGMA query_only = ON")
             return connection
         except sqlite3.Error as error:
             if connection is not None:
@@ -133,7 +136,7 @@ class OpenAQRequestLedger:
 
     @contextmanager
     def _transaction(self, *, write):
-        with closing(self._connect()) as connection:
+        with closing(self._connect(write=write)) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 self._validate_configuration(connection)

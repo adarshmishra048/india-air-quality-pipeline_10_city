@@ -26,6 +26,8 @@ from openaq_request_budget import (
     RequestBudgetExceeded,
 )
 
+from notifications.pipeline_control import require_pipeline_unpaused
+
 LIVE_RUN_DIR = Path("data/metadata/live_pipeline_runs")
 PILOT_CITIES = {
     "delhi",
@@ -192,6 +194,9 @@ def run_live_pipeline(
         print("Production approved: False")
         print("DRY RUN COMPLETED SUCCESSFULLY")
         return None
+
+    # Persistent pipeline pause protection.
+    require_pipeline_unpaused()
 
     budget_before = None
     if request_budget is not None:

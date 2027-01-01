@@ -310,6 +310,7 @@ class CredentialPreflightTests(unittest.TestCase):
         # dependencies; the incomplete source review lacks the full repo.
         from contextlib import redirect_stdout
         from io import StringIO
+        from notifications.pipeline_control import require_pipeline_unpaused
         source=Path(__file__).resolve().parents[1]/"daily_pipeline_orchestrator.py"
         tree=ast.parse(source.read_text())
         fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="_run_daily_pipeline")
@@ -323,7 +324,8 @@ class CredentialPreflightTests(unittest.TestCase):
                 ensure_no_unresolved_runs=lambda **k:dict(successful_count=0,unresolved_count=0),
                 ensure_no_unresolved_extractions=lambda **k:dict(matching_count=0,protected_count=0,unresolved_count=0),
                 OpenAQRequestLedger=ledger,write_daily_manifest=write,
-                RequestAuthorizationError=RequestAuthorizationError)
+                RequestAuthorizationError=RequestAuthorizationError,
+                require_pipeline_unpaused=require_pipeline_unpaused)
         exec(compile(ast.Module(body=[fn],type_ignores=[]),str(source),"exec"),ns)
         run=ns["_run_daily_pipeline"]
         for value in ("","  "):

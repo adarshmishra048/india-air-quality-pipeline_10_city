@@ -30,6 +30,7 @@ from openaq_request_budget import (
 )
 
 from openaq_budgeted_session import create_budgeted_session
+from notifications.pipeline_control import require_pipeline_unpaused
 
 # ============================================================
 # CONFIGURATION
@@ -241,6 +242,9 @@ def refresh_registry(
     if not execute:
         print("DRY RUN: API requests: 0; files created: 0")
         return None
+
+    # Persistent pipeline pause protection.
+    require_pipeline_unpaused()
 
     # --------------------------------------------------------
     # BUDGET VALIDATION

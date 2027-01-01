@@ -35,6 +35,8 @@ from supabase_integration.batch_reporting import (
     utc_now,
 )
 
+from notifications.pipeline_control import require_pipeline_unpaused
+
 AUTHORIZATION_ENV = "SUPABASE_BATCH_INGESTION_ENABLED"
 
 CONNECT_TIMEOUT = 10
@@ -412,6 +414,9 @@ def execute_batch(*, authorized=False):
     """Execute the approved batch once and persist its outcome."""
 
     validate_authorization(authorized)
+
+    # Persistent pipeline pause protection.
+    require_pipeline_unpaused()
 
     plan, prepared_objects = prepare_batch()
 

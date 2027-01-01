@@ -35,6 +35,8 @@ from extraction_manifest import (
     save_extraction_manifest,
 )
 
+from notifications.pipeline_control import require_pipeline_unpaused
+
 # ==================================================
 # EXTRACTION CONFIGURATION
 # ==================================================
@@ -415,6 +417,8 @@ def execute_extraction(
     request_budget=None,
 ):
     """Extract measurements using an optional shared per-run budget."""
+    # Persistent pipeline pause protection.
+    require_pipeline_unpaused()
     fetch_options = {}
     if request_budget is not None:
         if not isinstance(request_budget, OpenAQRequestBudget):
