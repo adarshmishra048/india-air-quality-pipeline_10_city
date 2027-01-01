@@ -16,7 +16,7 @@ from supabase_integration import daily_ingestion as p
 # ============================================================
 
 POLL_INTERVAL_SECONDS = 30
-MONITOR_TIMEOUT_SECONDS = 45 * 60
+MONITOR_TIMEOUT_SECONDS = j.MONITOR_TIMEOUT_SECONDS
 
 MAX_MONITOR_ATTEMPTS = j.MAX_MONITOR_REQUESTS_PER_RUN
 

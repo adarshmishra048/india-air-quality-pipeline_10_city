@@ -33,6 +33,7 @@ MONTHLY_SUBMISSION_LIMIT = 31
 MONTHLY_MONITOR_LIMIT = 2790
 MONTHLY_CANCEL_LIMIT = 31
 
+MONITOR_TIMEOUT_SECONDS = 45 * 60
 MAX_MONITOR_REQUESTS_PER_RUN = 90
 MAX_CANCEL_REQUESTS_PER_RUN = 1
 
@@ -832,6 +833,83 @@ def read_state(db):
             "Event predates job registration.",
         )
 
+        # A detached, one-shot status check. This uses the existing monitor
+        # allowance, but never transfers the original execution ownership.
+        if kind == "TERMINAL_VERIFY_RESERVED":
+            validate_run_id(run_id)
+            require(
+                job["status"] == "SUBMITTED"
+                and job["submission_attempts"] == 1
+                and job.get("recovery_attempts", 0) == 1
+                and job["run_id"] == run_id
+                and job["owner"] is not None
+                and owner != job["owner"]
+                and job["monitor_attempts"] == 0
+                and job["cancel_attempts"] == 0
+                and not job["monitor_pending"]
+                and not job["cancel_pending"]
+                and "manual_reconciliation" not in job
+                and "terminal_verification" not in job,
+                "Execution is not eligible for detached terminal verification.",
+            )
+            require(
+                (instant - parse_timestamp(job["submission_reserved_at"])).total_seconds()
+                >= MONITOR_TIMEOUT_SECONDS,
+                "Original monitoring deadline has not elapsed.",
+            )
+            require(
+                job["monitor_attempts"] < MAX_MONITOR_REQUESTS_PER_RUN,
+                "Per-run monitoring limit exceeded.",
+            )
+            reserve_budget(usage, instant, 1)
+            job["monitor_attempts"] += 1
+            job["monitor_pending"] = True
+            job["status"] = "MONITORING"
+            job["terminal_verification"] = {
+                "owner": owner,
+                "reserved_at": stamp,
+                "status": "RESERVED",
+                "provider_authenticated": False,
+            }
+            job["last_event_at"] = stamp
+            continue
+
+        if "terminal_verification" in job:
+            verification = job["terminal_verification"]
+            require(
+                verification["status"] == "RESERVED"
+                and job["status"] == "MONITORING"
+                and job["monitor_pending"]
+                and not job["cancel_pending"]
+                and owner == verification["owner"]
+                and run_id == job["run_id"] and run_id is not None,
+                "Detached verification is not pending or ownership mismatched.",
+            )
+            if kind == "TERMINAL_VERIFY_UNCERTAIN":
+                # Keep pending evidence and consumed budget. No second check.
+                job["status"] = "UNCERTAIN"
+                verification["status"] = "UNCERTAIN"
+            else:
+                parts = kind.split(":")
+                require(
+                    len(parts) == 3
+                    and parts[0] == "TERMINAL_VERIFY_RESULT"
+                    and parts[1] in {"COMPLETED", "FAILED"},
+                    "Invalid detached terminal result.",
+                )
+                h.validate_checksum(parts[2])
+                job["status"] = parts[1]
+                job["monitor_pending"] = False
+                verification.update(
+                    status=parts[1],
+                    evidence_sha256=parts[2],
+                    provider_authenticated=True,
+                    evidence_source="authenticated_jobs_api",
+                )
+            verification["recorded_at"] = stamp
+            job["last_event_at"] = stamp
+            continue
+
         # Manual reconciliation records evidence without
         # transferring ownership or releasing execution blocks.
         if kind.startswith("RECONCILIATION:"):
@@ -1340,6 +1418,61 @@ class DatabricksJobLedger:
         self.scope = scope
         self.pid = os.getpid()
         return request
+
+    def reserve_terminal_verification(
+        self, scope, run_id, *, expected_plan_sha256,
+        expected_request_sha256, expected_report_sha256,
+        authorized=False, owner_exited=False,
+    ):
+        """Reserve a detached status request without adopting the old owner."""
+        authorize(authorized)
+        require(owner_exited is True, "Explicit previous owner exit attestation required.")
+        validate_scope(scope)
+        validate_run_id(run_id)
+        for checksum in (expected_plan_sha256, expected_request_sha256, expected_report_sha256):
+            h.validate_checksum(checksum)
+        require(
+            self.owner is None and self.scope is None and self.pid is None,
+            "Ledger instance already owns an execution.",
+        )
+        owner = uuid.uuid4().hex
+        with transaction(self.path, write=True) as db:
+            jobs, _ = read_state(db)
+            job = jobs.get(scope)
+            require(job is not None, "Job is not registered.")
+            require(
+                job["plan_sha256"] == expected_plan_sha256
+                and job["request_sha256"] == expected_request_sha256
+                and job["report_sha256"] == expected_report_sha256,
+                "Terminal verification approval checksum mismatch.",
+            )
+            self._append(db, scope, "TERMINAL_VERIFY_RESERVED", owner, run_id)
+        self.owner, self.scope, self.pid = owner, scope, os.getpid()
+
+    def _finish_terminal_verification(self, run_id, *, response=None, authorized=False):
+        """Internal authenticated coordinator boundary; never accept operator evidence."""
+        authorize(authorized)
+        self._require_owner()
+        validate_run_id(run_id)
+        if response is None:
+            kind = "TERMINAL_VERIFY_UNCERTAIN"
+        else:
+            from databricks_integration import job_monitor as m
+            status = m.parse_monitor_response(response, expected_run_id=run_id)
+            require(status.terminal, "Remote execution is not terminal.")
+            outcome = "COMPLETED" if status.successful else "FAILED"
+            kind = f"TERMINAL_VERIFY_RESULT:{outcome}:{p.sha256(response)}"
+        with transaction(self.path, write=True) as db:
+            jobs, _ = read_state(db)
+            job = jobs.get(self.scope)
+            require(job is not None, "Owned job does not exist.")
+            verification = job.get("terminal_verification", {})
+            require(
+                verification.get("owner") == self.owner
+                and verification.get("status") == "RESERVED",
+                "Detached verification ownership mismatch.",
+            )
+            self._append(db, self.scope, kind, self.owner, run_id)
 
     def _require_owner(self):
         require(
