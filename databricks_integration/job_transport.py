@@ -14,6 +14,7 @@ from pathlib import Path
 from databricks_integration import daily_handoff as h
 from databricks_integration import job_ledger as j
 from supabase_integration import daily_ingestion as p
+from notifications.pipeline_control import require_pipeline_unpaused
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,6 +33,11 @@ READ_CHUNK_BYTES = 4096
 # Must remain disabled until remote notebooks, job settings,
 # authentication and retry behavior have been verified.
 LIVE_TRANSPORT_READY = False
+
+
+# Recovery is independently gated. Installing this code cannot enable it.
+LIVE_RECOVERY_READY = False
+RECOVERY_AUTHORIZATION_ENV = "DATABRICKS_DAILY_JOB_RECOVERY_ENABLED"
 
 EXPECTED_WORKSPACE_HOST = "https://dbc-df0f7503-caa3.cloud.databricks.com"
 
@@ -322,9 +328,7 @@ def validate_command(command):
         )
 
     except Exception:
-        raise JobTransportError(
-            "Invalid Databricks request JSON."
-        ) from None
+        raise JobTransportError("Invalid Databricks request JSON.") from None
 
     require(
         build_command(request) == command,
@@ -369,6 +373,10 @@ def execute_cli(
 
     command = validate_command(command)
 
+    # Block new submissions without disabling monitoring or cancellation.
+    if command[2] == "run-now":
+        require_pipeline_unpaused()
+
     validate_executable()
 
     environment = build_environment()
@@ -384,6 +392,9 @@ def execute_cli(
     try:
         # Recheck authorization immediately before execution.
         authorize(authorized)
+
+        if command[2] == "run-now":
+            require_pipeline_unpaused()
 
         process = subprocess.Popen(
             command,
@@ -756,4 +767,148 @@ def submit_daily_job(
         raise JobTransportError(
             "Databricks submission outcome requires "
             "investigation. Inspect the ledger; do not retry."
+        ) from None
+
+# ============================================================
+# EXPLICIT IDENTITY-PRESERVING RECOVERY (NEVER SCHEDULED)
+# ============================================================
+
+
+def authorize_recovery(*, authorized=False, recovery_authorized=False):
+    """Require both existing transport and separate recovery approvals."""
+    authorize(authorized)
+    require(
+        recovery_authorized is True,
+        "Explicit Databricks recovery authorization required.",
+    )
+    require(
+        LIVE_RECOVERY_READY is True,
+        "Live Databricks recovery is not ready.",
+    )
+    require(
+        os.environ.get(RECOVERY_AUTHORIZATION_ENV) == "true",
+        "Databricks recovery environment authorization required.",
+    )
+
+
+def recover_daily_job(
+    live_manifest,
+    *,
+    expected_plan_sha256,
+    expected_request_sha256,
+    expected_report_sha256,
+    authorized=False,
+    recovery_authorized=False,
+    project_root=PROJECT_ROOT,
+):
+    """Reissue the same canonical request once, with no application retry.
+
+    Does not extract, ingest, register a new job or automatically monitor.
+    The recovery interlock must remain off until deployment verification,
+    including the CLI's own retry behavior, is complete.
+    """
+    def check_authorization():
+        authorize_recovery(
+            authorized=authorized,
+            recovery_authorized=recovery_authorized,
+        )
+        require_pipeline_unpaused()
+
+    check_authorization()
+    root = Path(project_root).absolute()
+    for checksum in (
+        expected_plan_sha256,
+        expected_request_sha256,
+        expected_report_sha256,
+    ):
+        h.validate_checksum(checksum)
+
+    validate_executable()
+    build_environment()
+    handoff = h.prepare_daily_handoff(
+        live_manifest,
+        expected_plan_sha256=expected_plan_sha256,
+        authorized=authorized,
+        project_root=root,
+    )
+    request = j.validate_handoff(handoff)
+    require(
+        handoff["plan_sha256"] == expected_plan_sha256
+        and handoff["request_sha256"] == expected_request_sha256
+        and handoff["report_sha256"] == expected_report_sha256,
+        "Recovery handoff approval mismatch.",
+    )
+
+    command = build_command(request)
+    validate_command(command)
+
+    ledger = j.DatabricksJobLedger(
+        root / "data" / "metadata" / "databricks_job_ledger" / "usage.sqlite3"
+    )
+    scope = handoff["date_scope"]
+    check_authorization()
+
+    reserved_request = ledger.reserve_recovery(
+        scope,
+        expected_plan_sha256=expected_plan_sha256,
+        expected_request_sha256=expected_request_sha256,
+        expected_report_sha256=expected_report_sha256,
+        authorized=True,
+    )
+
+    confirmed = False
+    try:
+        require(
+            p.canonical(reserved_request) == p.canonical(request),
+            "Reserved recovery request differs from handoff.",
+        )
+        fresh = h.prepare_daily_handoff(
+            live_manifest,
+            expected_plan_sha256=expected_plan_sha256,
+            authorized=authorized,
+            project_root=root,
+        )
+        require(
+            p.canonical(fresh) == p.canonical(handoff),
+            "Handoff evidence changed before recovery.",
+        )
+        check_authorization()
+
+        # Exactly one application-level invocation. No loops or refunds.
+        response = execute_cli(command, authorized=authorized)
+        run_id = parse_submission_response(response)
+        ledger.confirm_submission(run_id, authorized=True)
+        confirmed = True
+
+        return SubmissionResult(
+            job_id=h.JOB_ID,
+            run_id=run_id,
+            date_scope=scope,
+            plan_sha256=expected_plan_sha256,
+            request_sha256=expected_request_sha256,
+            status="SUBMITTED",
+            ledger=ledger,
+        )
+
+    except BaseException as error:
+        if not confirmed:
+            try:
+                current = ledger.snapshot()["jobs"][scope]
+                if (
+                    current["owner"] == ledger.owner
+                    and current["status"] in {"SUBMISSION_RESERVED", "SUBMITTED"}
+                ):
+                    ledger.mark_uncertain(
+                        run_id=current["run_id"],
+                        authorized=True,
+                    )
+            except BaseException:
+                # A committed reservation is never removed or refunded.
+                pass
+
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
+
+        raise JobTransportError(
+            "Databricks recovery outcome requires manual review. Do not retry."
         ) from None

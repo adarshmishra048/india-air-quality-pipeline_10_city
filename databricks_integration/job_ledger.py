@@ -891,6 +891,47 @@ def read_state(db):
 
             continue
 
+
+        # A single, independently budgeted recovery is permitted only
+        # for an unresolved submission with no known remote run ID.
+        # Keep the original reservation, timestamp and checksums intact.
+        if kind == "RECOVERY_RESERVED":
+            require(
+                job["status"] == "UNCERTAIN"
+                and job["run_id"] is None
+                and job["submission_attempts"] == 1
+                and job.get("recovery_attempts", 0) == 0
+                and job["monitor_attempts"] == 0
+                and job["cancel_attempts"] == 0
+                and not job["monitor_pending"]
+                and not job["cancel_pending"]
+                and job["submission_reserved_at"] is not None
+                and "manual_reconciliation" not in job
+                and job["owner"] is not None
+                and owner != job["owner"]
+                and run_id is None,
+                "Execution is not eligible for recovery.",
+            )
+
+            require(
+                not any(
+                    other["status"] in BLOCKING_STATES
+                    for other_scope, other in jobs.items()
+                    if other_scope != scope
+                ),
+                "Another unresolved execution blocks recovery.",
+            )
+
+            # Counts against the SAME daily/monthly submission limits.
+            # This is a second request reservation, not a second logical job.
+            reserve_budget(usage, instant, 0)
+            job["recovery_attempts"] = 1
+            job["recovery_reserved_at"] = stamp
+            job["owner"] = owner
+            job["status"] = "SUBMISSION_RESERVED"
+            job["last_event_at"] = stamp
+            continue
+
         require(
             job["status"] not in TERMINAL_STATES,
             "Terminal job cannot be modified.",
@@ -1242,6 +1283,62 @@ class DatabricksJobLedger:
         self.scope = scope
         self.pid = os.getpid()
 
+        return request
+
+
+    def reserve_recovery(
+        self,
+        scope,
+        *,
+        expected_plan_sha256,
+        expected_request_sha256,
+        expected_report_sha256,
+        authorized=False,
+    ):
+        """Reserve one explicit recovery of the immutable original request."""
+        authorize(authorized)
+        validate_scope(scope)
+        for checksum in (
+            expected_plan_sha256,
+            expected_request_sha256,
+            expected_report_sha256,
+        ):
+            h.validate_checksum(checksum)
+
+        require(
+            self.owner is None and self.scope is None and self.pid is None,
+            "Ledger instance already owns an execution.",
+        )
+
+        owner = uuid.uuid4().hex
+
+        with transaction(self.path, write=True) as db:
+            jobs, _ = read_state(db)
+            job = jobs.get(scope)
+            require(job is not None, "Job is not registered.")
+
+            require(
+                job["plan_sha256"] == expected_plan_sha256
+                and job["request_sha256"] == expected_request_sha256
+                and job["report_sha256"] == expected_report_sha256,
+                "Recovery approval checksum mismatch.",
+            )
+
+            request = json.loads(p.canonical(job["request"]))
+
+            require(
+                p.sha256(p.canonical(request)) == expected_request_sha256
+                and request["idempotency_token"] == expected_plan_sha256,
+                "Original recovery request mismatch.",
+            )
+
+            # Replay validates eligibility, ownership, single attempt and
+            # both budget periods before this transaction can commit.
+            self._append(db, scope, "RECOVERY_RESERVED", owner)
+
+        self.owner = owner
+        self.scope = scope
+        self.pid = os.getpid()
         return request
 
     def _require_owner(self):
