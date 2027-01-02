@@ -21,7 +21,7 @@ from databricks_integration import notebook_ledger_store as s
 from databricks_integration import daily_handoff as h
 from databricks_integration import job_ledger as j
 from databricks_integration import job_transport as t
-from test_daily_notebook_candidates import fixture, Backend
+from tests.test_daily_notebook_candidates import fixture, Backend
 
 class ApprovalTests(unittest.TestCase):
     def setUp(self):
