@@ -7,6 +7,7 @@ import json
 import re
 
 from datetime import date, datetime, timezone
+from databricks_integration import notebook_approvals as approvals
 
 # ============================================================
 # INDEPENDENT SAFETY LIMITS
@@ -170,7 +171,7 @@ def validate_notebook_parameters(parameters):
     )
 
     require(
-        set(parameters) == PARAMETER_NAMES,
+        set(parameters) in (PARAMETER_NAMES, PARAMETER_NAMES | {approvals.PARAMETER}),
         "Unexpected or missing notebook parameters.",
     )
 
@@ -276,7 +277,16 @@ def validate_notebook_parameters(parameters):
             f"Unsafe ingestion plan flag: {field}.",
         )
 
+    optional = {}
+    if approvals.PARAMETER in parameters:
+        try:
+            approvals.parse_bundle(parameters[approvals.PARAMETER], plan, checksum)
+        except approvals.ApprovalError as error:
+            raise NotebookParameterError("Invalid signed approval envelope.") from error
+        optional[approvals.PARAMETER] = parameters[approvals.PARAMETER]
+
     return {
+        **optional,
         "schema_version": 1,
         "status": "PARAMETERS_VALIDATED",
         "measurement_date_utc": measurement_date,
@@ -911,6 +921,7 @@ def validate_daily_notebook_request(parameters):
     return {
         "schema_version": 1,
         "status": "DAILY_NOTEBOOK_REQUEST_VALIDATED",
+        **({approvals.PARAMETER: envelope[approvals.PARAMETER]} if approvals.PARAMETER in envelope else {}),
         "measurement_date_utc": envelope["measurement_date_utc"],
         "date_scope": envelope["date_scope"],
         "plan_sha256": envelope["plan_sha256"],
@@ -934,3 +945,16 @@ def validate_daily_notebook_request(parameters):
         "automatic_resume_enabled": False,
         "production_enabled": False,
     }
+
+
+def read_job_parameters(widgets):
+    """Read exact legacy parameters plus optional signed approval widget.
+    Empty default represents legacy mode; signed-only deployment rejects it.
+    """
+    for name in sorted(PARAMETER_NAMES | {approvals.PARAMETER}):
+        widgets.text(name, "")
+    result = {name: widgets.get(name) for name in sorted(PARAMETER_NAMES)}
+    value = widgets.get(approvals.PARAMETER)
+    if value != "":
+        result[approvals.PARAMETER] = value
+    return result

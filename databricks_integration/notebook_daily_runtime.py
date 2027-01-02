@@ -53,6 +53,11 @@ def check_approval(validated, stage, trusted_value):
 
 def _trusted_approval(dbutils, validated, stage):
     try:
+        if n.approvals.verify_stage(validated, stage):
+            return
+    except n.approvals.ApprovalError:
+        raise DailyRuntimeError("Signed stage approval rejected.") from None
+    try:
         value = dbutils.secrets.get(scope=APPROVAL_SCOPE, key=APPROVAL_KEYS[stage])
     except Exception:
         raise DailyRuntimeError("Independent daily approval unavailable.") from None

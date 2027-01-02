@@ -368,6 +368,12 @@ def execute_cli(command, *, authorized=False):
     if operation == "run-now":
         require_pipeline_unpaused()
         arguments = {"payload": command[4].encode("utf-8")}
+        # The canonical payload was independently validated by validate_command.
+        # Recheck signatures and expiry immediately before network entry.
+        req = p.parse_json(arguments["payload"], "Databricks job request")
+        params = req.get("job_parameters", {})
+        if h.approvals.REQUIRE_SIGNED_APPROVALS or h.approvals.PARAMETER in params:
+            h.approvals.verify_parameters(params)
     else:
         arguments = {"run_id": int(command[3])}
 
@@ -447,6 +453,7 @@ def submit_daily_job(
     expected_report_sha256=None,
     authorized=False,
     project_root=PROJECT_ROOT,
+    execution_approvals=None,
 ):
     """Validate, reserve and submit one daily Databricks job."""
 
@@ -455,6 +462,11 @@ def submit_daily_job(
     root = Path(project_root).absolute()
 
     checksum = h.validate_checksum(expected_plan_sha256)
+
+    # Signed mode still requires independent full request and report approvals.
+    require(execution_approvals is None or (expected_request_sha256 is not None and expected_report_sha256 is not None),
+            "Signed submission requires independent request and report approvals.")
+    approval_kwargs = ({"execution_approvals": execution_approvals} if execution_approvals is not None else {})
 
     # Validate independent orchestration approvals.
 
@@ -481,9 +493,12 @@ def submit_daily_job(
         expected_plan_sha256=checksum,
         authorized=authorized,
         project_root=root,
+        **approval_kwargs,
     )
 
     request = j.validate_handoff(handoff)
+    if execution_approvals is not None or h.approvals.REQUIRE_SIGNED_APPROVALS:
+        h.approvals.verify_parameters(request["job_parameters"])
 
     # Bind the reconstructed handoff to the independently
     # approved orchestration evidence before consuming
@@ -566,6 +581,7 @@ def submit_daily_job(
             expected_plan_sha256=checksum,
             authorized=authorized,
             project_root=root,
+            **approval_kwargs,
         )
 
         require(

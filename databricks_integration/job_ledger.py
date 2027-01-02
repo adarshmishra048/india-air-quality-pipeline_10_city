@@ -184,13 +184,10 @@ def validate_request(request):
 
     require(
         isinstance(parameters, dict)
-        and set(parameters)
-        == {
-            "measurement_date_utc",
-            "date_scope",
-            "plan_sha256",
-            "daily_ingestion_plan",
-        },
+        and set(parameters) in (
+            {"measurement_date_utc", "date_scope", "plan_sha256", "daily_ingestion_plan"},
+            {"measurement_date_utc", "date_scope", "plan_sha256", "daily_ingestion_plan", h.approvals.PARAMETER},
+        ),
         "Unexpected job parameter schema.",
     )
 
@@ -252,7 +249,8 @@ def validate_request(request):
         "Job request exceeds size limit.",
     )
 
-    expected = h.build_job_request(plan, checksum)
+    expected = h.build_job_request(plan, checksum, **({"execution_approvals": parameters[h.approvals.PARAMETER]}
+        if h.approvals.PARAMETER in parameters else {}))
 
     require(
         p.canonical(expected) == p.canonical(request),

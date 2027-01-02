@@ -6,6 +6,7 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from databricks_integration import notebook_approvals as approvals
 
 from supabase_integration import daily_ingestion as planner
 from supabase_integration.daily_ingestion_ledger import (
@@ -343,7 +344,7 @@ def validate_execution_report(
     )
 
 
-def build_job_request(plan, checksum):
+def build_job_request(plan, checksum, *, execution_approvals=None):
     """Construct a bounded, deterministic Jobs API request."""
 
     validate_checksum(checksum)
@@ -361,6 +362,13 @@ def build_job_request(plan, checksum):
         "plan_sha256": checksum,
         "daily_ingestion_plan": canonical_plan,
     }
+
+    if execution_approvals is not None:
+        try:
+            approvals.parse_bundle(execution_approvals, plan, checksum)
+        except approvals.ApprovalError:
+            raise DailyHandoffError("Invalid signed approval envelope.") from None
+        parameters[approvals.PARAMETER] = execution_approvals
 
     for value in parameters.values():
 
@@ -390,6 +398,7 @@ def prepare_daily_handoff(
     expected_plan_sha256,
     authorized=False,
     project_root=PROJECT_ROOT,
+    execution_approvals=None,
 ):
     """Prepare a validated handoff without executing a cloud operation."""
 
@@ -456,7 +465,10 @@ def prepare_daily_handoff(
     request = build_job_request(
         plan,
         checksum,
+        **({"execution_approvals": execution_approvals} if execution_approvals is not None else {}),
     )
+    if execution_approvals is not None:
+        approvals.verify(execution_approvals, plan, checksum)
 
     # Recheck authorization immediately before returning.
     authorize(authorized)

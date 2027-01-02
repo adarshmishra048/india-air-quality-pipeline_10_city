@@ -41,6 +41,11 @@ def check_approval(v, stage, value):
 def authorize(v, stage, dbutils):
     gate(stage)
     try:
+        if n.approvals.verify_stage(v, stage):
+            return
+    except n.approvals.ApprovalError:
+        raise r.DailyRuntimeError("Signed downstream approval rejected.") from None
+    try:
         value = dbutils.secrets.get(scope=r.APPROVAL_SCOPE, key=APPROVAL_KEYS[stage])
     except Exception:
         raise r.DailyRuntimeError("Independent downstream approval unavailable.") from None
